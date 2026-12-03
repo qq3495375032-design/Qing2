@@ -8,6 +8,21 @@ Every change to this repository MUST append an entry here with:
 
 ---
 
+## [v0.2.0-p2-dpi-fix] — 2026-12-03
+
+- **Motivation / Source**: First live STS2 capture on Windows 2560x1600 (150% DPI scaling) revealed that `GetWindowRect` without DPI awareness returned logical coordinates, cropping the bottom hand cards and right-side enemies.
+- **Added**:
+  - `_ensure_dpi_aware()` calling `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` (with `SetProcessDPIAware()` fallback) in `src/ava_platform/windows/live_capture.py`.
+- **Changed**:
+  - `src/ava_platform/windows/live_capture.py`: Enabled Per-Monitor V2 DPI awareness before window enumeration and capture so full physical window frames are captured on high-DPI displays.
+  - `CHANGELOG.md`: Recorded High-DPI capture fix.
+- **Removed**:
+  - None.
+- **Verification**: Local `pytest -v` (27/27 passed) and GitHub Actions Ubuntu CI verified; ready for full-frame STS2 recapture.
+- **Rollback Anchor**: Check out tag `v0.2.0-p2-win-tools` (`d7eb0b0`) or revert this commit.
+
+---
+
 ## [v0.2.0-p2-win-tools] — 2026-12-03
 
 - **Motivation / Source**: Stage 2 kickoff following Phase 1 CI sign-off (v0.2.0-p1-ci): add isolated Windows capture/recording/normalization/labeling tools and hardware probe (Revision 3), plus close GPT's Stage-1 no-network runtime verification debt.

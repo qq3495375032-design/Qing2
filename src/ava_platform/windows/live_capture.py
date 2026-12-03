@@ -50,9 +50,33 @@ class _BITMAPINFO(ctypes.Structure):
     _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
 
 
+_DPI_INITIALIZED = False
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+
+
+def _ensure_dpi_aware() -> None:
+    """Enable Per-Monitor V2 DPI awareness so GetWindowRect returns physical pixels."""
+    global _DPI_INITIALIZED
+    if _DPI_INITIALIZED or sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    try:
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        if not user32.SetProcessDpiAwarenessContext(_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+            user32.SetProcessDPIAware()
+    except Exception:
+        try:
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
+    _DPI_INITIALIZED = True
+
+
 def _require_windows() -> None:
     if sys.platform != "win32":
         raise RuntimeError("ava_platform.windows.live_capture requires Windows (win32)")
+    _ensure_dpi_aware()
 
 
 def list_visible_windows(min_size: int = 100) -> list[WindowInfo]:
