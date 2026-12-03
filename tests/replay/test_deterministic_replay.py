@@ -160,3 +160,28 @@ def test_cli_compare_and_schemas_commands(tmp_path: Path, capsys: pytest.Capture
     assert rc2 == 0
     assert (schema_dir / "Frame.schema.json").exists()
     assert (schema_dir / "EvalReport.schema.json").exists()
+
+
+def test_custom_syncable_clock_is_synced_without_inheriting_fake_clock() -> None:
+    class CustomReplayClock:
+        origin = "custom_replay_clock"
+
+        def __init__(self) -> None:
+            self.synced_timestamps: list[int] = []
+            self._now = 0
+
+        def now_ms(self) -> int:
+            return self._now
+
+        def sync_ms(self, timestamp_ms: int) -> int:
+            self._now = timestamp_ms
+            self.synced_timestamps.append(timestamp_ms)
+            return self._now
+
+    clock = CustomReplayClock()
+    source = ImageSequenceSource(GAME_MANIFEST)
+    ReplayRunner(policy=FixedIntervalTrigger(interval_ms=2000), clock=clock).run(source)
+    assert len(clock.synced_timestamps) == 24
+    assert clock.synced_timestamps[0] == 0
+    assert clock.synced_timestamps[-1] == 5750
+    assert clock.now_ms() == 5750

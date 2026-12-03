@@ -15,6 +15,7 @@ class EventBus:
     def __init__(self) -> None:
         self._seq: int = 0
         self._events: list[Event] = []
+        self._event_ids: set[str] = set()
         self._handlers: list[EventHandler] = []
 
     def next_seq(self) -> int:
@@ -26,6 +27,9 @@ class EventBus:
         self._handlers.append(handler)
 
     def publish(self, event: Event) -> Event:
+        if event.event_id in self._event_ids:
+            raise ValueError(f"Duplicate event_id published to EventBus: {event.event_id!r}")
+        self._event_ids.add(event.event_id)
         self._events.append(event)
         for handler in self._handlers:
             handler(event)
@@ -39,3 +43,4 @@ class EventBus:
     def reset(self) -> None:
         self._seq = 0
         self._events.clear()
+        self._event_ids.clear()

@@ -18,6 +18,14 @@ class Clock(Protocol):
         """Return current timestamp in integer milliseconds."""
 
 
+@runtime_checkable
+class SyncableClock(Clock, Protocol):
+    """Optional replay-clock protocol allowing ReplayRunner to sync frame time."""
+
+    def sync_ms(self, timestamp_ms: int) -> int:
+        """Synchronize clock time to a replay frame's relative timestamp in ms."""
+
+
 class SystemClock:
     """Real monotonic system clock for live or wall-clock measurement."""
 
@@ -28,7 +36,7 @@ class SystemClock:
 
 
 class FakeClock:
-    """Deterministic controllable clock for headless unit and replay tests."""
+    """Deterministic controllable clock implementing SyncableClock for headless tests."""
 
     origin: str = "fake_clock"
 
@@ -51,3 +59,6 @@ class FakeClock:
             raise ValueError("timestamp_ms must be non-negative")
         self._now_ms = int(timestamp_ms)
         return self._now_ms
+
+    def sync_ms(self, timestamp_ms: int) -> int:
+        return self.set(timestamp_ms)

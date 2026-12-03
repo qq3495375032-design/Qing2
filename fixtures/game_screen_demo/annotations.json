@@ -4,12 +4,14 @@
   "annotation_schema_version": "0.2.0",
   "recording_id": "rec_game_screen_demo_001",
   "domain": "game_screen",
+  "annotation_coverage": "exhaustive",
   "temporal_tolerance_ms": 500,
   "spatial_match_rule": {
     "mode": "none",
     "threshold": 0.1
   },
   "merge_gap_ms": 300,
+  "merge_gap_scope": "annotation_protocol_only",
   "annotations": [
     {
       "annotation_id": "gs_neg_hover_01",

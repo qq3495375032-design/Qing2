@@ -129,9 +129,11 @@ def generate_game_screen_demo() -> None:
         dataset_version="0.2.0",
         recording_id=recording_id,
         domain="game_screen",
+        annotation_coverage="exhaustive",
         temporal_tolerance_ms=500,
         spatial_match_rule=SpatialMatchRule(mode="none", threshold=0.1),
         merge_gap_ms=300,
+        merge_gap_scope="annotation_protocol_only",
         annotations=[
             Annotation(
                 annotation_id="gs_neg_hover_01",
@@ -289,9 +291,11 @@ def generate_real_video_demo() -> None:
         dataset_version="0.2.0",
         recording_id=recording_id,
         domain="real_video",
+        annotation_coverage="exhaustive",
         temporal_tolerance_ms=500,
         spatial_match_rule=SpatialMatchRule(mode="iou", threshold=0.25),
         merge_gap_ms=300,
+        merge_gap_scope="annotation_protocol_only",
         annotations=[
             Annotation(
                 annotation_id="rv_neg_flicker_01",

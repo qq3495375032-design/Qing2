@@ -11,6 +11,8 @@ from ava_core import SCHEMA_VERSION
 
 DomainType = Literal["game_screen", "real_video", "other"]
 SpatialMatchMode = Literal["none", "iou", "center_distance"]
+AnnotationCoverageMode = Literal["sparse", "exhaustive"]
+MergeGapScope = Literal["annotation_protocol_only", "merge_detections"]
 
 
 class StrictModel(BaseModel):
@@ -120,6 +122,11 @@ class RecordingManifest(StrictModel):
                 raise ValueError("Manifest frames must have non-decreasing timestamp_relative_ms")
             prev_idx = entry.source_frame_index
             prev_ts = entry.timestamp_relative_ms
+        if self.duration_ms < self.frames[-1].timestamp_relative_ms:
+            raise ValueError(
+                f"Manifest duration_ms ({self.duration_ms}) must be >= "
+                f"last frame timestamp_relative_ms ({self.frames[-1].timestamp_relative_ms})"
+            )
         return self
 
 
@@ -321,10 +328,26 @@ class DatasetAnnotationBundle(StrictModel):
     annotation_schema_version: str = SCHEMA_VERSION
     recording_id: str
     domain: DomainType
+    annotation_coverage: AnnotationCoverageMode = "sparse"
     temporal_tolerance_ms: int = Field(default=500, ge=0)
     spatial_match_rule: SpatialMatchRule = Field(default_factory=SpatialMatchRule)
     merge_gap_ms: int = Field(default=300, ge=0)
+    merge_gap_scope: MergeGapScope = "annotation_protocol_only"
     annotations: list[Annotation] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_bundle_integrity(self) -> DatasetAnnotationBundle:
+        seen_ids: set[str] = set()
+        for ann in self.annotations:
+            if ann.annotation_id in seen_ids:
+                raise ValueError(f"Duplicate annotation_id in bundle: {ann.annotation_id!r}")
+            seen_ids.add(ann.annotation_id)
+            if ann.recording_id != self.recording_id:
+                raise ValueError(
+                    f"Annotation {ann.annotation_id!r} recording_id ({ann.recording_id!r}) "
+                    f"does not match bundle recording_id ({self.recording_id!r})"
+                )
+        return self
 
 
 class EvalMatchPair(StrictModel):
@@ -354,7 +377,25 @@ class MissedEventDetail(StrictModel):
 
 
 class FalsePositiveDetail(StrictModel):
-    """False Positive (unmatched detected event) audit record."""
+    """False Positive (scored unmatched detected event) audit record."""
+
+    recording_id: str
+    event_id: str
+    seq: int
+    source_frame_index: int
+    timestamp_relative_ms: int
+    change_score: float
+    trigger_reason: str
+    fp_category: Literal[
+        "negative_window_false_alarm",
+        "duplicate_trigger_on_positive",
+        "unmatched_in_exhaustive_clip",
+    ] = "unmatched_in_exhaustive_clip"
+    related_annotation_id: str | None = None
+
+
+class UnscoredDetectionDetail(StrictModel):
+    """Detection falling inside an unlabeled region under sparse annotation coverage."""
 
     recording_id: str
     event_id: str
@@ -371,27 +412,32 @@ class FunctionalMetrics(StrictModel):
     recording_id: str
     dataset_id: str
     dataset_version: str
+    annotation_coverage: AnnotationCoverageMode
     policy_id: str
     config_hash: str
     total_frames: int = Field(ge=0)
     triggered_events: int = Field(ge=0)
+    evaluated_events: int = Field(ge=0)
     trigger_compression_ratio: float = Field(ge=0.0)
     positive_gt_count: int = Field(ge=0)
     negative_window_count: int = Field(ge=0)
     tp: int = Field(ge=0)
     fn: int = Field(ge=0)
     fp: int = Field(ge=0)
+    unscored_count: int = Field(default=0, ge=0)
     precision: float = Field(ge=0.0, le=1.0)
     recall: float = Field(ge=0.0, le=1.0)
     f1: float = Field(ge=0.0, le=1.0)
     fp_per_minute: float = Field(ge=0.0)
-    duration_ms: int = Field(ge=0)
+    duration_ms: int = Field(gt=0)
+    scored_duration_ms: int = Field(gt=0)
     detection_latency_mean_ms: float | None = None
     detection_latency_median_ms: float | None = None
     detection_latency_p95_ms: float | None = None
     matched_pairs: list[EvalMatchPair] = Field(default_factory=list)
     false_negatives: list[MissedEventDetail] = Field(default_factory=list)
     false_positives: list[FalsePositiveDetail] = Field(default_factory=list)
+    unscored_detections: list[UnscoredDetectionDetail] = Field(default_factory=list)
     sample_size_note: str = ""
 
 

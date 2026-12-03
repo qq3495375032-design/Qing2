@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ava_core import SCHEMA_VERSION, __version__
-from ava_core.clock import Clock, FakeClock
+from ava_core.clock import Clock, FakeClock, SyncableClock
 from ava_core.contracts.models import (
     AttentionDecision,
     Event,
@@ -131,8 +131,8 @@ class ReplayRunner:
                 frame = loaded.frame
                 last_ts_ms = max(last_ts_ms, frame.timestamp_relative_ms)
 
-                if isinstance(self.clock, FakeClock):
-                    self.clock.set(frame.timestamp_relative_ms)
+                if isinstance(self.clock, SyncableClock):
+                    self.clock.sync_ms(frame.timestamp_relative_ms)
 
                 masked_image = self.privacy_mask.apply(loaded.image)
                 masked_loaded = LoadedFrame(frame=frame, image=masked_image)

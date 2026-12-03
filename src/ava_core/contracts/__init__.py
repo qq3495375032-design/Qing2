@@ -3,6 +3,7 @@
 from ava_core.contracts.models import (
     PHASE1_CONTRACT_MODELS,
     Annotation,
+    AnnotationCoverageMode,
     AttentionDecision,
     DatasetAnnotationBundle,
     DomainType,
@@ -14,6 +15,7 @@ from ava_core.contracts.models import (
     Frame,
     FunctionalMetrics,
     ManifestFrameEntry,
+    MergeGapScope,
     MissedEventDetail,
     NormalizedBox,
     NormalizedError,
@@ -24,12 +26,14 @@ from ava_core.contracts.models import (
     SpatialMatchMode,
     SpatialMatchRule,
     TraceRecord,
+    UnscoredDetectionDetail,
     UsageMetadata,
     export_json_schemas,
 )
 
 __all__ = [
     "Annotation",
+    "AnnotationCoverageMode",
     "AttentionDecision",
     "DatasetAnnotationBundle",
     "DomainType",
@@ -41,6 +45,7 @@ __all__ = [
     "Frame",
     "FunctionalMetrics",
     "ManifestFrameEntry",
+    "MergeGapScope",
     "MissedEventDetail",
     "NormalizedBox",
     "NormalizedError",
@@ -52,6 +57,7 @@ __all__ = [
     "SpatialMatchMode",
     "SpatialMatchRule",
     "TraceRecord",
+    "UnscoredDetectionDetail",
     "UsageMetadata",
     "export_json_schemas",
 ]

@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from ava_core.contracts import (
     Annotation,
+    DatasetAnnotationBundle,
     Frame,
     ManifestFrameEntry,
     NormalizedBox,
@@ -81,6 +82,64 @@ def test_manifest_enforces_monotonic_frame_index_and_timestamp() -> None:
                     image_sha256="b",
                 ),
             ],
+        )
+
+    # duration_ms must be >= last frame timestamp_relative_ms
+    with pytest.raises(ValidationError, match="duration_ms"):
+        RecordingManifest(
+            recording_id="rec_short_dur",
+            domain="game_screen",
+            duration_ms=200,
+            frames=[
+                ManifestFrameEntry(
+                    source_frame_index=0,
+                    timestamp_relative_ms=0,
+                    file_name="f0.png",
+                    width=10,
+                    height=10,
+                    image_sha256="a",
+                ),
+                ManifestFrameEntry(
+                    source_frame_index=1,
+                    timestamp_relative_ms=500,
+                    file_name="f1.png",
+                    width=10,
+                    height=10,
+                    image_sha256="b",
+                ),
+            ],
+        )
+
+
+def test_annotation_bundle_rejects_duplicate_ids_and_cross_recording() -> None:
+    a1 = Annotation(
+        annotation_id="dup",
+        recording_id="rec1",
+        domain="game_screen",
+        frame_start=0,
+        frame_end=1,
+        timestamp_start_ms=0,
+        timestamp_end_ms=250,
+        event_type="state_change",
+        expected_detection=True,
+    )
+    with pytest.raises(ValidationError, match="Duplicate annotation_id"):
+        DatasetAnnotationBundle(
+            dataset_id="d1",
+            dataset_version="1.0",
+            recording_id="rec1",
+            domain="game_screen",
+            annotations=[a1, a1],
+        )
+
+    a_other = a1.model_copy(update={"annotation_id": "a2", "recording_id": "rec_other"})
+    with pytest.raises(ValidationError, match="does not match bundle recording_id"):
+        DatasetAnnotationBundle(
+            dataset_id="d1",
+            dataset_version="1.0",
+            recording_id="rec1",
+            domain="game_screen",
+            annotations=[a_other],
         )
 
 
