@@ -8,6 +8,25 @@ Every change to this repository MUST append an entry here with:
 
 ---
 
+## [v0.2.0-p2-adaptive-attention] — 2026-12-03
+
+- **Motivation / Source**: Pull forward user's core foveated-vision / VFX-suppression mechanism as a pluggable 4th policy (`adaptive_attention`) and benchmark it head-to-head against `fixed`, `pixel_diff`, and `noise_tolerant` on real STS2 combat (`sts2_combat_02`, 172 frames) plus built-in dual-domain golden fixtures.
+- **Added**:
+  - `AdaptiveAttentionTrigger` and `_extract_grid_components` in `src/ava_core/perception/triggers.py` (mean-centered RGB structure grid, unsupervised transient-flicker heat map, persistence filter, global layout-shift fast path, and clustered multi-ROI extraction).
+  - Foveated evidence export (`--save-foveated`) in `src/ava_core/replay/runner.py` & `src/ava_core/cli.py`, exporting low-res global thumbnails (`global_context_ref`), native-res local ROI crops (`roi_refs`), and measured `foveated_pixel_ratio`.
+  - `tests/unit/test_adaptive_attention.py`: 3 unit/replay tests verifying VFX suppression, global-shift fast path, foveated crop export, and 1.000 F1 on both synthetic golden fixtures.
+- **Changed**:
+  - `src/ava_core/events/packet_builder.py`: Supported explicit `global_context_ref` and `extra_context` for foveated packets.
+  - `src/ava_core/perception/__init__.py` & `src/ava_core/cli.py`: Registered `adaptive_attention` policy.
+  - `.github/workflows/ci.yml`: Added `adaptive_attention` to both CI `ava compare` runs.
+  - `CHANGELOG.md`: Recorded `adaptive_attention` milestone.
+- **Removed**:
+  - None.
+- **Verification**: Local `pytest -v` (30/30 passed); real `sts2_combat_02` 4-way benchmark recorded (1.000 Recall / 0ms median latency / 40.6% avg pixel ratio, while exposing 31 duplicate-in-turn triggers vs `pixel_diff`'s 6 FPs); GitHub Actions Ubuntu CI verified.
+- **Rollback Anchor**: Check out tag `v0.2.0-p2-dpi-fix` (`a2e0878`) or revert this commit.
+
+---
+
 ## [v0.2.0-p2-dpi-fix] — 2026-12-03
 
 - **Motivation / Source**: First live STS2 capture on Windows 2560x1600 (150% DPI scaling) revealed that `GetWindowRect` without DPI awareness returned logical coordinates, cropping the bottom hand cards and right-side enemies.

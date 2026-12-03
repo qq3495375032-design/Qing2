@@ -20,8 +20,10 @@ class TriggerResult:
     event_type: str = "visual_change"
     reason: str = ""
     region: NormalizedBox | None = None
+    regions: list[NormalizedBox] = field(default_factory=list)
     region_ids: list[str] = field(default_factory=list)
     attribution_candidates: list[str] = field(default_factory=list)
+    is_global_shift: bool = False
 
 
 @runtime_checkable
@@ -406,6 +408,263 @@ class NoiseTolerantMotionTrigger:
         )
 
 
+def _extract_grid_components(
+    active: np.ndarray,
+    max_rois: int = 3,
+    pad_cells: int = 1,
+) -> list[NormalizedBox]:
+    """Group active grid cells into up to max_rois tight padded NormalizedBox ROIs (8-connected)."""
+    rows, cols = active.shape
+    visited = np.zeros_like(active, dtype=bool)
+    components: list[tuple[int, int, int, int, int]] = []  # (cell_count, r0, c0, r1, c1)
+
+    for r in range(rows):
+        for c in range(cols):
+            if not active[r, c] or visited[r, c]:
+                continue
+            stack = [(r, c)]
+            visited[r, c] = True
+            r_min = r_max = r
+            c_min = c_max = c
+            count = 0
+            while stack:
+                cr, cc = stack.pop()
+                count += 1
+                if cr < r_min:
+                    r_min = cr
+                if cr > r_max:
+                    r_max = cr
+                if cc < c_min:
+                    c_min = cc
+                if cc > c_max:
+                    c_max = cc
+                for dr in (-1, 0, 1):
+                    for dc in (-1, 0, 1):
+                        if dr == 0 and dc == 0:
+                            continue
+                        nr, nc = cr + dr, cc + dc
+                        if 0 <= nr < rows and 0 <= nc < cols and active[nr, nc] and not visited[nr, nc]:
+                            visited[nr, nc] = True
+                            stack.append((nr, nc))
+            components.append((count, r_min, c_min, r_max, c_max))
+
+    components.sort(key=lambda item: (-item[0], item[1], item[2]))
+    boxes: list[NormalizedBox] = []
+    for idx, (_cnt, r0, c0, r1, c1) in enumerate(components[:max_rois]):
+        pr0 = max(0, r0 - pad_cells)
+        pc0 = max(0, c0 - pad_cells)
+        pr1 = min(rows, r1 + 1 + pad_cells)
+        pc1 = min(cols, c1 + 1 + pad_cells)
+        boxes.append(
+            NormalizedBox(
+                x1=round(pc0 / float(cols), 6),
+                y1=round(pr0 / float(rows), 6),
+                x2=round(pc1 / float(cols), 6),
+                y2=round(pr1 / float(rows), 6),
+                region_id=f"focus_roi_{idx}",
+            )
+        )
+    return boxes
+
+
+class AdaptiveAttentionTrigger:
+    """Strategy D: unsupervised transient-VFX suppression + persistent-change multi-ROI focus.
+
+    - Mean-centers block RGB structure to ignore uniform lighting/exposure flicker.
+    - Tracks a per-block transient flicker heat map: regions that repeatedly deviate and
+      revert (character breathing, sparks, hover highlights, swaying foliage) get down-weighted.
+    - Requires localized changes to persist across `min_persist_frames` to reject 1-frame VFX,
+      while allowing immediate fast-path triggers on large global layout shifts (overlays/maps).
+    - Emits clustered focus ROIs so downstream EvidencePackets can pair a low-res global
+      context thumbnail with high-res local crops of only the meaningfully changed areas.
+    """
+
+    def __init__(
+        self,
+        grid_rows: int = 12,
+        grid_cols: int = 20,
+        block_diff_threshold: float = 0.085,
+        min_changed_blocks: int = 3,
+        min_persist_frames: int = 2,
+        global_shift_fraction: float = 0.35,
+        cooldown_ms: int = 400,
+        heat_increment: float = 0.30,
+        heat_decay: float = 0.94,
+        heat_suppression: float = 0.65,
+        max_rois: int = 3,
+        roi_pad_cells: int = 1,
+    ) -> None:
+        if grid_rows < 2 or grid_cols < 2:
+            raise ValueError("grid dimensions must be >= 2")
+        self.grid_rows = int(grid_rows)
+        self.grid_cols = int(grid_cols)
+        self.block_diff_threshold = float(block_diff_threshold)
+        self.min_changed_blocks = int(min_changed_blocks)
+        self.min_persist_frames = int(min_persist_frames)
+        self.global_shift_fraction = float(global_shift_fraction)
+        self.cooldown_ms = int(cooldown_ms)
+        self.heat_increment = float(heat_increment)
+        self.heat_decay = float(heat_decay)
+        self.heat_suppression = float(heat_suppression)
+        self.max_rois = int(max_rois)
+        self.roi_pad_cells = int(roi_pad_cells)
+        self.reset()
+
+    @property
+    def policy_id(self) -> str:
+        return "adaptive_attention"
+
+    def config_dict(self) -> dict[str, Any]:
+        return {
+            "policy_id": self.policy_id,
+            "grid_rows": self.grid_rows,
+            "grid_cols": self.grid_cols,
+            "block_diff_threshold": self.block_diff_threshold,
+            "min_changed_blocks": self.min_changed_blocks,
+            "min_persist_frames": self.min_persist_frames,
+            "global_shift_fraction": self.global_shift_fraction,
+            "cooldown_ms": self.cooldown_ms,
+            "heat_increment": self.heat_increment,
+            "heat_decay": self.heat_decay,
+            "heat_suppression": self.heat_suppression,
+            "max_rois": self.max_rois,
+            "roi_pad_cells": self.roi_pad_cells,
+        }
+
+    def reset(self) -> None:
+        self._ref_grid: np.ndarray | None = None
+        self._prev_deviated: np.ndarray | None = None
+        self._persist_count: np.ndarray | None = None
+        self._flicker_heat: np.ndarray | None = None
+        self._last_trigger_ms: int | None = None
+
+    def _compute_structure_grid(self, image: np.ndarray) -> np.ndarray:
+        arr = image.astype(np.float32) / 255.0
+        h, w = arr.shape[:2]
+        r_edges = np.linspace(0, h, self.grid_rows + 1, dtype=int)
+        c_edges = np.linspace(0, w, self.grid_cols + 1, dtype=int)
+        grid = np.zeros((self.grid_rows, self.grid_cols, 3), dtype=np.float32)
+        for r in range(self.grid_rows):
+            r0, r1 = int(r_edges[r]), max(int(r_edges[r]) + 1, int(r_edges[r + 1]))
+            for c in range(self.grid_cols):
+                c0, c1 = int(c_edges[c]), max(int(c_edges[c]) + 1, int(c_edges[c + 1]))
+                grid[r, c] = arr[r0:r1, c0:c1].mean(axis=(0, 1))
+        # Mean-center per channel across the frame to cancel uniform global lighting flicker
+        return grid - grid.mean(axis=(0, 1), keepdims=True)
+
+    def evaluate(
+        self,
+        loaded: LoadedFrame,
+        attention: AttentionDecision | None = None,
+    ) -> TriggerResult:
+        ts = loaded.frame.timestamp_relative_ms
+        cur = self._compute_structure_grid(loaded.image)
+
+        if self._ref_grid is None:
+            self._ref_grid = cur
+            self._prev_deviated = np.zeros((self.grid_rows, self.grid_cols), dtype=bool)
+            self._persist_count = np.zeros((self.grid_rows, self.grid_cols), dtype=np.int32)
+            self._flicker_heat = np.zeros((self.grid_rows, self.grid_cols), dtype=np.float32)
+            return TriggerResult(triggered=False, change_score=0.0, reason="reference_initialized")
+
+        assert self._prev_deviated is not None
+        assert self._persist_count is not None
+        assert self._flicker_heat is not None
+
+        raw_diff = np.abs(cur - self._ref_grid).mean(axis=2)
+        raw_deviated = raw_diff >= self.block_diff_threshold
+        total_cells = self.grid_rows * self.grid_cols
+        raw_fraction = float(raw_deviated.sum()) / float(total_cells)
+
+        # Update transient flicker heat map: blocks that deviated last frame and reverted now
+        reverted = self._prev_deviated & (~raw_deviated)
+        self._flicker_heat = np.clip(
+            self._flicker_heat * self.heat_decay + reverted.astype(np.float32) * self.heat_increment,
+            0.0,
+            1.0,
+        )
+        weights = np.clip(1.0 - self.heat_suppression * self._flicker_heat, 0.25, 1.0)
+        weighted_diff = raw_diff * weights
+        weighted_deviated = weighted_diff >= self.block_diff_threshold
+
+        # Increment persistence count for sustained changes; reset reverted blocks
+        self._persist_count = np.where(weighted_deviated, self._persist_count + 1, 0)
+        self._prev_deviated = raw_deviated
+
+        # Fast path: global layout shift (overlay, reward modal, map transition) triggers immediately
+        if raw_fraction >= self.global_shift_fraction:
+            score = float(raw_diff[raw_deviated].mean()) if raw_deviated.any() else float(raw_diff.max())
+            if self._last_trigger_ms is not None and (ts - self._last_trigger_ms) < self.cooldown_ms:
+                return TriggerResult(
+                    triggered=False,
+                    change_score=round(score, 6),
+                    reason="global_shift_cooldown_active",
+                )
+            self._ref_grid = cur
+            self._persist_count.fill(0)
+            self._prev_deviated.fill(False)
+            self._last_trigger_ms = ts
+            full_box = NormalizedBox(x1=0.0, y1=0.0, x2=1.0, y2=1.0, region_id="global_frame")
+            return TriggerResult(
+                triggered=True,
+                change_score=round(score, 6),
+                event_type="global_layout_shift",
+                reason=f"global_shift_fraction={raw_fraction:.2f}",
+                region=full_box,
+                regions=[full_box],
+                region_ids=["global_frame"],
+                attribution_candidates=["overlay_or_scene_transition"],
+                is_global_shift=True,
+            )
+
+        # Localized persistent focus check (suppresses 1-frame VFX & heated breathing zones)
+        persistent_mask = self._persist_count >= self.min_persist_frames
+        persistent_count = int(persistent_mask.sum())
+        score = (
+            float(weighted_diff[persistent_mask].mean())
+            if persistent_count > 0
+            else float(weighted_diff.max())
+        )
+
+        if persistent_count >= self.min_changed_blocks:
+            if self._last_trigger_ms is not None and (ts - self._last_trigger_ms) < self.cooldown_ms:
+                return TriggerResult(
+                    triggered=False,
+                    change_score=round(score, 6),
+                    reason="cooldown_active",
+                )
+            rois = _extract_grid_components(
+                persistent_mask, max_rois=self.max_rois, pad_cells=self.roi_pad_cells
+            )
+            union_box = NormalizedBox(
+                x1=min(b.x1 for b in rois),
+                y1=min(b.y1 for b in rois),
+                x2=max(b.x2 for b in rois),
+                y2=max(b.y2 for b in rois),
+            )
+            self._ref_grid = cur
+            self._persist_count.fill(0)
+            self._prev_deviated.fill(False)
+            self._last_trigger_ms = ts
+            return TriggerResult(
+                triggered=True,
+                change_score=round(score, 6),
+                event_type="persistent_focus_change",
+                reason=f"persistent_blocks={persistent_count},rois={len(rois)}",
+                region=union_box,
+                regions=rois,
+                region_ids=[b.region_id or f"focus_roi_{i}" for i, b in enumerate(rois)],
+                attribution_candidates=["persistent_state_or_object_change"],
+                is_global_shift=False,
+            )
+
+        return TriggerResult(
+            triggered=False,
+            change_score=round(score, 6),
+            reason=f"waiting_or_transient(persistent={persistent_count},raw={int(raw_deviated.sum())})",
+        )
+
+
 def build_trigger_policy(name: str, **kwargs: Any) -> TriggerPolicy:
     """Factory creating a named trigger policy for CLI and experiments."""
     key = name.strip().lower()
@@ -415,4 +674,8 @@ def build_trigger_policy(name: str, **kwargs: Any) -> TriggerPolicy:
         return PixelDiffStabilityTrigger(**kwargs)
     if key == "noise_tolerant":
         return NoiseTolerantMotionTrigger(**kwargs)
-    raise ValueError(f"Unknown trigger policy: {name!r}. Choose from: fixed, pixel_diff, noise_tolerant")
+    if key == "adaptive_attention":
+        return AdaptiveAttentionTrigger(**kwargs)
+    raise ValueError(
+        f"Unknown trigger policy: {name!r}. Choose from: fixed, pixel_diff, noise_tolerant, adaptive_attention"
+    )

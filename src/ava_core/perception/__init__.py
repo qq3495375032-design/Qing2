@@ -2,6 +2,7 @@
 
 from ava_core.perception.masking import PrivacyMask, crop_normalized_box
 from ava_core.perception.triggers import (
+    AdaptiveAttentionTrigger,
     FixedIntervalTrigger,
     NoiseTolerantMotionTrigger,
     PixelDiffStabilityTrigger,
@@ -11,6 +12,7 @@ from ava_core.perception.triggers import (
 )
 
 __all__ = [
+    "AdaptiveAttentionTrigger",
     "FixedIntervalTrigger",
     "NoiseTolerantMotionTrigger",
     "PixelDiffStabilityTrigger",

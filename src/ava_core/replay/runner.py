@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
 from ava_core import SCHEMA_VERSION, __version__
 from ava_core.clock import Clock, FakeClock, SyncableClock
 from ava_core.contracts.models import (
@@ -23,7 +25,7 @@ from ava_core.contracts.models import (
 from ava_core.events.bus import EventBus
 from ava_core.events.packet_builder import EvidencePacketBuilder
 from ava_core.hashing import canonical_json_hash, sha256_bytes
-from ava_core.perception.masking import PrivacyMask
+from ava_core.perception.masking import PrivacyMask, crop_normalized_box
 from ava_core.perception.triggers import TriggerPolicy
 from ava_core.providers.base import ProviderAdapter
 from ava_core.providers.manual_handoff import DEFAULT_MANUAL_PROMPT
@@ -68,6 +70,8 @@ class ReplayRunner:
         prompt_text: str = DEFAULT_MANUAL_PROMPT,
         seed: int = 0,
         sampling_interval_ms: int = 1000,
+        save_foveated_crops: bool = False,
+        foveated_global_width: int = 320,
     ) -> None:
         self.policy = policy
         self.clock: Clock = clock if clock is not None else FakeClock(0)
@@ -77,6 +81,8 @@ class ReplayRunner:
         self.prompt_hash = sha256_bytes(prompt_text.encode("utf-8"))
         self.seed = int(seed)
         self.sampling_interval_ms = int(sampling_interval_ms)
+        self.save_foveated_crops = bool(save_foveated_crops)
+        self.foveated_global_width = int(foveated_global_width)
 
     def config_payload(self) -> dict[str, Any]:
         return {
@@ -87,6 +93,8 @@ class ReplayRunner:
             "prompt_hash": self.prompt_hash if self.provider else None,
             "seed": self.seed,
             "sampling_interval_ms": self.sampling_interval_ms,
+            "save_foveated_crops": self.save_foveated_crops,
+            "foveated_global_width": self.foveated_global_width,
             "schema_version": SCHEMA_VERSION,
         }
 
@@ -183,6 +191,18 @@ class ReplayRunner:
 
                 if result.triggered:
                     ev_seq = bus.next_seq()
+                    focus_rois = list(result.regions) if result.regions else ([result.region] if result.region else [])
+                    attention = AttentionDecision(
+                        decision_id=f"{frame.recording_id}:att{frame.source_frame_index:06d}",
+                        recording_id=frame.recording_id,
+                        policy_id=self.policy.policy_id,
+                        regions=focus_rois,
+                        sampling_interval_ms=self.sampling_interval_ms,
+                        target_resolution=(frame.width, frame.height),
+                        reason=result.reason or "triggered_focus",
+                        hard_constraints_applied=hard_constraints,
+                    )
+
                     event = Event(
                         event_id=f"{frame.recording_id}:ev{ev_seq:06d}",
                         recording_id=frame.recording_id,
@@ -200,7 +220,50 @@ class ReplayRunner:
                     )
                     bus.publish(event)
 
-                    packet = packet_builder.build(event=event, frame=frame)
+                    global_ref = frame.image_ref
+                    roi_refs: list[str] = []
+                    extra_ctx: dict[str, Any] = {
+                        "attention_regions": [b.model_dump() for b in focus_rois],
+                        "is_global_shift": result.is_global_shift,
+                    }
+
+                    # Compute foveated pixel budget ratio and optionally export low-res global + HQ ROI crops
+                    full_px = frame.width * frame.height
+                    thumb_w = min(frame.width, self.foveated_global_width)
+                    thumb_h = max(1, int(round(frame.height * (thumb_w / float(frame.width)))))
+                    thumb_px = thumb_w * thumb_h
+
+                    if focus_rois and not result.is_global_shift:
+                        roi_px_total = 0
+                        for r_idx, box in enumerate(focus_rois):
+                            crop_arr = crop_normalized_box(masked_image, box)
+                            roi_px_total += int(crop_arr.shape[0] * crop_arr.shape[1])
+                            if self.save_foveated_crops and out_dir is not None:
+                                fov_dir = Path(out_dir) / "foveated"
+                                fov_dir.mkdir(parents=True, exist_ok=True)
+                                roi_name = f"ev{ev_seq:04d}_f{frame.source_frame_index:04d}_roi{r_idx}.png"
+                                Image.fromarray(crop_arr, mode="RGB").save(fov_dir / roi_name, format="PNG")
+                                roi_refs.append(f"foveated/{roi_name}")
+                        extra_ctx["foveated_pixel_ratio"] = round((thumb_px + roi_px_total) / float(full_px), 4)
+                    else:
+                        extra_ctx["foveated_pixel_ratio"] = 1.0
+
+                    if self.save_foveated_crops and out_dir is not None:
+                        fov_dir = Path(out_dir) / "foveated"
+                        fov_dir.mkdir(parents=True, exist_ok=True)
+                        glob_name = f"ev{ev_seq:04d}_f{frame.source_frame_index:04d}_global_{thumb_w}w.png"
+                        Image.fromarray(masked_image, mode="RGB").resize(
+                            (thumb_w, thumb_h), Image.Resampling.BILINEAR
+                        ).save(fov_dir / glob_name, format="PNG")
+                        global_ref = f"foveated/{glob_name}"
+
+                    packet = packet_builder.build(
+                        event=event,
+                        frame=frame,
+                        global_context_ref=global_ref,
+                        roi_refs=roi_refs,
+                        extra_context=extra_ctx,
+                    )
                     packets.append(packet)
 
                     if self.provider is not None:

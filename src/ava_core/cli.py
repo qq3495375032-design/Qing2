@@ -41,7 +41,13 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     clock = FakeClock(0)
     policy = build_trigger_policy(args.policy)
     provider = _build_provider(args.provider, args.cassette, clock)
-    runner = ReplayRunner(policy=policy, clock=clock, provider=provider, seed=args.seed)
+    runner = ReplayRunner(
+        policy=policy,
+        clock=clock,
+        provider=provider,
+        seed=args.seed,
+        save_foveated_crops=args.save_foveated,
+    )
     result = runner.run(source=source, run_id=args.run_id, out_dir=args.out)
 
     summary = {
@@ -65,7 +71,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     bundle = load_annotation_bundle(args.annotations)
     clock = FakeClock(0)
     policy = build_trigger_policy(args.policy)
-    runner = ReplayRunner(policy=policy, clock=clock, seed=args.seed)
+    runner = ReplayRunner(
+        policy=policy,
+        clock=clock,
+        seed=args.seed,
+        save_foveated_crops=args.save_foveated,
+    )
     run_res = runner.run(source=source, run_id=args.run_id, out_dir=args.out)
     report = evaluate_replay(run_res, bundle)
 
@@ -90,7 +101,12 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     for name in policy_names:
         clock = FakeClock(0)
         policy = build_trigger_policy(name)
-        runner = ReplayRunner(policy=policy, clock=clock, seed=args.seed)
+        runner = ReplayRunner(
+            policy=policy,
+            clock=clock,
+            seed=args.seed,
+            save_foveated_crops=args.save_foveated,
+        )
         policy_out = Path(args.out) / name if args.out else None
         run_res = runner.run(source=source, run_id=f"compare_{name}", out_dir=policy_out)
         reports.append(evaluate_replay(run_res, bundle))
@@ -151,31 +167,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ava", description="AVA Phase-1 headless replay & eval CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    policy_choices = ["fixed", "pixel_diff", "noise_tolerant", "adaptive_attention"]
+
     p_rep = sub.add_parser("replay", help="Run a deterministic replay on a normalized manifest")
     p_rep.add_argument("--manifest", required=True)
-    p_rep.add_argument("--policy", default="pixel_diff", choices=["fixed", "pixel_diff", "noise_tolerant"])
+    p_rep.add_argument("--policy", default="pixel_diff", choices=policy_choices)
     p_rep.add_argument("--provider", default="none", choices=["none", "mock", "recorded"])
     p_rep.add_argument("--cassette", default=None)
     p_rep.add_argument("--seed", type=int, default=0)
     p_rep.add_argument("--run-id", default="cli_replay")
     p_rep.add_argument("--out", default=None)
+    p_rep.add_argument("--save-foveated", action="store_true", help="Export low-res global + HQ ROI crops")
     p_rep.set_defaults(func=_cmd_replay)
 
     p_ev = sub.add_parser("eval", help="Evaluate one policy against sparse annotations")
     p_ev.add_argument("--manifest", required=True)
     p_ev.add_argument("--annotations", required=True)
-    p_ev.add_argument("--policy", default="pixel_diff", choices=["fixed", "pixel_diff", "noise_tolerant"])
+    p_ev.add_argument("--policy", default="pixel_diff", choices=policy_choices)
     p_ev.add_argument("--seed", type=int, default=0)
     p_ev.add_argument("--run-id", default="cli_eval")
     p_ev.add_argument("--out", default=None)
+    p_ev.add_argument("--save-foveated", action="store_true", help="Export low-res global + HQ ROI crops")
     p_ev.set_defaults(func=_cmd_eval)
 
     p_cmp = sub.add_parser("compare", help="Compare multiple trigger policies on the same manifest")
     p_cmp.add_argument("--manifest", required=True)
     p_cmp.add_argument("--annotations", required=True)
-    p_cmp.add_argument("--policies", default="fixed,pixel_diff,noise_tolerant")
+    p_cmp.add_argument("--policies", default="fixed,pixel_diff,noise_tolerant,adaptive_attention")
     p_cmp.add_argument("--seed", type=int, default=0)
     p_cmp.add_argument("--out", default=None)
+    p_cmp.add_argument("--save-foveated", action="store_true", help="Export low-res global + HQ ROI crops")
     p_cmp.set_defaults(func=_cmd_compare)
 
     p_exp = sub.add_parser("export-packet", help="Export an EvidencePacket for manual subscription review")

@@ -22,7 +22,9 @@ class EvidencePacketBuilder:
         self,
         event: Event,
         frame: Frame,
+        global_context_ref: str | None = None,
         roi_refs: list[str] | None = None,
+        extra_context: dict[str, Any] | None = None,
         unknowns: list[str] | None = None,
     ) -> EvidencePacket:
         self._counter += 1
@@ -32,10 +34,11 @@ class EvidencePacketBuilder:
             recording_id=frame.recording_id,
             event_ids=[event.event_id],
             frame_refs=[frame.image_ref],
-            global_context_ref=frame.image_ref,
+            global_context_ref=global_context_ref if global_context_ref is not None else frame.image_ref,
             roi_refs=list(roi_refs or []),
             task_context={
                 **self._task_context,
+                **(extra_context or {}),
                 "domain": frame.domain,
                 "event_type": event.event_type,
                 "source_frame_index": frame.source_frame_index,
