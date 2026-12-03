@@ -8,6 +8,20 @@ Every change to this repository MUST append an entry here with:
 
 ---
 
+## [v0.2.0-p1-ci] — 2026-12-03
+
+- **Motivation / Source**: Agreed between user, GPT, and Gemini to run automated headless Linux regression (`ubuntu-24.04`, Python 3.11, `permissions: contents: read`) on GitHub Actions and preserve dual-domain `ava compare` reports on every push/PR without paid APIs.
+- **Added**:
+  - `.github/workflows/ci.yml`: Headless Linux CI executing `pip install -e ".[dev]"`, `pytest -v`, dual-domain `ava compare` (`game_screen_demo` & `real_video_demo`), `$GITHUB_STEP_SUMMARY` tables, and artifact upload (`ci_reports/`).
+- **Changed**:
+  - `CHANGELOG.md`: Recorded CI addition.
+- **Removed**:
+  - None.
+- **Verification**: Verified via GitHub Actions `AVA Headless CI` workflow run on `main`.
+- **Rollback Anchor**: Check out tag `v0.2.0-p1-eval-fix` (`dcecd11`) or revert this commit.
+
+---
+
 ## [v0.2.0-p1-eval-fix] — 2026-12-03 (Commit `dcecd11`)
 
 - **Motivation / Source**: Independent static review by GPT on `7a62c00` identified P0 evaluation correctness bugs (greedy matching false misses, unlabeled regions counted as FP under sparse labels, zero-duration `FP/min=0`) and P1 reliability items (`isinstance(..., FakeClock)`, `merge_gap_ms` clarity, duplicate ID / cross-recording checks).
