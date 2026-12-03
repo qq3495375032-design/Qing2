@@ -18,6 +18,7 @@ from ava_core.contracts.models import (
     AttentionDecision,
     Event,
     EvidencePacket,
+    NormalizedBox,
     PerformanceReport,
     ProviderRequest,
     ProviderResponse,
@@ -59,6 +60,74 @@ class ReplayRunResult:
     trace_count: int
 
 
+def _prepare_export_rois(
+    boxes: list[NormalizedBox],
+    pad_ratio: float,
+    merge_gap_ratio: float,
+) -> list[NormalizedBox]:
+    """Pad exported ROI boxes and iteratively merge overlapping/narrow-gap neighbors.
+
+    Operates strictly post-trigger on exported crops so trigger policies remain untouched.
+    """
+    if not boxes:
+        return []
+    pad = max(0.0, float(pad_ratio))
+    work: list[tuple[float, float, float, float]] = []
+    for box in boxes:
+        x1 = max(0.0, box.x1 - pad)
+        y1 = max(0.0, box.y1 - pad)
+        x2 = min(1.0, box.x2 + pad)
+        y2 = min(1.0, box.y2 + pad)
+        if x2 > x1 and y2 > y1:
+            work.append((x1, y1, x2, y2))
+
+    if merge_gap_ratio >= 0.0:
+        gap = float(merge_gap_ratio)
+        merged = True
+        while merged and len(work) > 1:
+            merged = False
+            next_work: list[tuple[float, float, float, float]] = []
+            used = [False] * len(work)
+            for i in range(len(work)):
+                if used[i]:
+                    continue
+                ax1, ay1, ax2, ay2 = work[i]
+                used[i] = True
+                changed_box = True
+                while changed_box:
+                    changed_box = False
+                    for j in range(i + 1, len(work)):
+                        if used[j]:
+                            continue
+                        bx1, by1, bx2, by2 = work[j]
+                        if not (
+                            ax2 + gap < bx1
+                            or bx2 + gap < ax1
+                            or ay2 + gap < by1
+                            or by2 + gap < ay1
+                        ):
+                            ax1 = min(ax1, bx1)
+                            ay1 = min(ay1, by1)
+                            ax2 = max(ax2, bx2)
+                            ay2 = max(ay2, by2)
+                            used[j] = True
+                            changed_box = True
+                            merged = True
+                next_work.append((ax1, ay1, ax2, ay2))
+            work = next_work
+
+    return [
+        NormalizedBox(
+            x1=round(x1, 6),
+            y1=round(y1, 6),
+            x2=round(x2, 6),
+            y2=round(y2, 6),
+            region_id=f"export_roi_{idx}",
+        )
+        for idx, (x1, y1, x2, y2) in enumerate(work)
+    ]
+
+
 class ReplayRunner:
     """Runs a FrameSource deterministically through masking, triggers, packets, and optional provider."""
 
@@ -73,6 +142,9 @@ class ReplayRunner:
         sampling_interval_ms: int = 1000,
         save_foveated_crops: bool = False,
         foveated_global_width: int = 320,
+        foveated_full_frame_fallback_ratio: float = 0.85,
+        foveated_roi_pad_ratio: float = 0.025,
+        foveated_roi_merge_gap_ratio: float = 0.04,
     ) -> None:
         self.policy = policy
         self.clock: Clock = clock if clock is not None else FakeClock(0)
@@ -84,6 +156,9 @@ class ReplayRunner:
         self.sampling_interval_ms = int(sampling_interval_ms)
         self.save_foveated_crops = bool(save_foveated_crops)
         self.foveated_global_width = int(foveated_global_width)
+        self.foveated_full_frame_fallback_ratio = float(foveated_full_frame_fallback_ratio)
+        self.foveated_roi_pad_ratio = float(foveated_roi_pad_ratio)
+        self.foveated_roi_merge_gap_ratio = float(foveated_roi_merge_gap_ratio)
 
     def config_payload(self) -> dict[str, Any]:
         return {
@@ -96,6 +171,9 @@ class ReplayRunner:
             "sampling_interval_ms": self.sampling_interval_ms,
             "save_foveated_crops": self.save_foveated_crops,
             "foveated_global_width": self.foveated_global_width,
+            "foveated_full_frame_fallback_ratio": self.foveated_full_frame_fallback_ratio,
+            "foveated_roi_pad_ratio": self.foveated_roi_pad_ratio,
+            "foveated_roi_merge_gap_ratio": self.foveated_roi_merge_gap_ratio,
             "schema_version": SCHEMA_VERSION,
         }
 
@@ -234,10 +312,20 @@ class ReplayRunner:
                     thumb_h = max(1, int(round(frame.height * (thumb_w / float(frame.width)))))
                     thumb_px = thumb_w * thumb_h
 
+                    export_rois: list[NormalizedBox] = []
+                    union_roi_px = 0
+                    raw_roi_px_sum = 0
+                    union_ratio = 1.0
+                    export_crops: list[np.ndarray] = []
+
                     if focus_rois and not result.is_global_shift:
+                        export_rois = _prepare_export_rois(
+                            focus_rois,
+                            pad_ratio=self.foveated_roi_pad_ratio,
+                            merge_gap_ratio=self.foveated_roi_merge_gap_ratio,
+                        )
                         union_mask = np.zeros((frame.height, frame.width), dtype=bool)
-                        raw_roi_px_sum = 0
-                        for r_idx, box in enumerate(focus_rois):
+                        for box in export_rois:
                             x1 = max(0, min(frame.width - 1, int(round(box.x1 * frame.width))))
                             y1 = max(0, min(frame.height - 1, int(round(box.y1 * frame.height))))
                             x2 = max(x1 + 1, min(frame.width, int(round(box.x2 * frame.width))))
@@ -245,28 +333,54 @@ class ReplayRunner:
                             union_mask[y1:y2, x1:x2] = True
                             crop_arr = crop_normalized_box(masked_image, box)
                             raw_roi_px_sum += int(crop_arr.shape[0] * crop_arr.shape[1])
-                            if self.save_foveated_crops and out_dir is not None:
-                                fov_dir = Path(out_dir) / "foveated"
-                                fov_dir.mkdir(parents=True, exist_ok=True)
+                            export_crops.append(crop_arr)
+                        union_roi_px = int(union_mask.sum())
+                        union_ratio = union_roi_px / float(full_px)
+
+                    if result.is_global_shift:
+                        use_full_frame = True
+                        export_mode = "global_shift_full"
+                    elif not export_rois:
+                        use_full_frame = True
+                        export_mode = "full_frame_default"
+                    elif (
+                        union_ratio >= self.foveated_full_frame_fallback_ratio
+                        or (thumb_px + union_roi_px) >= full_px
+                    ):
+                        use_full_frame = True
+                        export_mode = "full_frame_fallback"
+                    else:
+                        use_full_frame = False
+                        export_mode = "foveated_thumb_plus_rois"
+
+                    extra_ctx["export_mode"] = export_mode
+                    if use_full_frame:
+                        extra_ctx["export_rois"] = []
+                        extra_ctx["roi_union_pixel_ratio"] = round(union_ratio, 4) if export_rois else 1.0
+                        extra_ctx["foveated_pixel_ratio"] = 1.0
+                        if self.save_foveated_crops and out_dir is not None:
+                            fov_dir = Path(out_dir) / "foveated"
+                            fov_dir.mkdir(parents=True, exist_ok=True)
+                            glob_name = f"ev{ev_seq:04d}_f{frame.source_frame_index:04d}_global_full.png"
+                            Image.fromarray(masked_image, mode="RGB").save(fov_dir / glob_name, format="PNG")
+                            global_ref = f"foveated/{glob_name}"
+                    else:
+                        extra_ctx["export_rois"] = [b.model_dump() for b in export_rois]
+                        extra_ctx["roi_union_pixel_ratio"] = round(union_ratio, 4)
+                        extra_ctx["roi_raw_sum_pixel_ratio"] = round(raw_roi_px_sum / float(full_px), 4)
+                        extra_ctx["foveated_pixel_ratio"] = round((thumb_px + union_roi_px) / float(full_px), 4)
+                        if self.save_foveated_crops and out_dir is not None:
+                            fov_dir = Path(out_dir) / "foveated"
+                            fov_dir.mkdir(parents=True, exist_ok=True)
+                            for r_idx, crop_arr in enumerate(export_crops):
                                 roi_name = f"ev{ev_seq:04d}_f{frame.source_frame_index:04d}_roi{r_idx}.png"
                                 Image.fromarray(crop_arr, mode="RGB").save(fov_dir / roi_name, format="PNG")
                                 roi_refs.append(f"foveated/{roi_name}")
-                        union_roi_px = int(union_mask.sum())
-                        extra_ctx["roi_union_pixel_ratio"] = round(union_roi_px / float(full_px), 4)
-                        extra_ctx["roi_raw_sum_pixel_ratio"] = round(raw_roi_px_sum / float(full_px), 4)
-                        extra_ctx["foveated_pixel_ratio"] = round((thumb_px + union_roi_px) / float(full_px), 4)
-                    else:
-                        extra_ctx["roi_union_pixel_ratio"] = 1.0
-                        extra_ctx["foveated_pixel_ratio"] = 1.0
-
-                    if self.save_foveated_crops and out_dir is not None:
-                        fov_dir = Path(out_dir) / "foveated"
-                        fov_dir.mkdir(parents=True, exist_ok=True)
-                        glob_name = f"ev{ev_seq:04d}_f{frame.source_frame_index:04d}_global_{thumb_w}w.png"
-                        Image.fromarray(masked_image, mode="RGB").resize(
-                            (thumb_w, thumb_h), Image.Resampling.BILINEAR
-                        ).save(fov_dir / glob_name, format="PNG")
-                        global_ref = f"foveated/{glob_name}"
+                            glob_name = f"ev{ev_seq:04d}_f{frame.source_frame_index:04d}_global_{thumb_w}w.png"
+                            Image.fromarray(masked_image, mode="RGB").resize(
+                                (thumb_w, thumb_h), Image.Resampling.BILINEAR
+                            ).save(fov_dir / glob_name, format="PNG")
+                            global_ref = f"foveated/{glob_name}"
 
                     packet = packet_builder.build(
                         event=event,

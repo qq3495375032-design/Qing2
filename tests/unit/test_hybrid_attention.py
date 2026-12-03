@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from ava_core.clock import FakeClock
 from ava_core.contracts import Frame, NormalizedBox
@@ -167,14 +168,168 @@ def test_runner_roi_union_pixel_ratio_avoids_overlap_double_counting() -> None:
         def frames(self) -> Iterator[LoadedFrame]:
             yield _frame(0, np.zeros((100, 200, 3), dtype=np.uint8))
 
-    res = ReplayRunner(policy=_OverlapPolicy(), clock=FakeClock(0), foveated_global_width=50).run(
-        _OneFrameSource()
-    )
+    res = ReplayRunner(
+        policy=_OverlapPolicy(),
+        clock=FakeClock(0),
+        foveated_global_width=50,
+        foveated_roi_pad_ratio=0.0,
+        foveated_roi_merge_gap_ratio=-1.0,
+    ).run(_OneFrameSource())
     ctx = res.functional.packets[0].task_context
     assert ctx["roi_union_pixel_ratio"] == 0.75
     assert ctx["roi_raw_sum_pixel_ratio"] == 1.0
     # thumb = 50x25 = 1250 px (0.0625 of 20000); union ROI = 0.75 -> total 0.8125 (NOT 1.0625!)
     assert abs(ctx["foveated_pixel_ratio"] - 0.8125) < 1e-4
+
+
+def test_runner_global_shift_exports_native_full_res_not_320px(tmp_path: Path) -> None:
+    """Blind-test E05 fix: is_global_shift=True must export full native resolution, not 320px thumb."""
+
+    class _GlobalShiftPolicy:
+        policy_id = "global_shift_stub"
+
+        def config_dict(self) -> dict:
+            return {"policy_id": self.policy_id}
+
+        def reset(self) -> None:
+            pass
+
+        def evaluate(self, loaded: LoadedFrame, attention=None) -> TriggerResult:
+            return TriggerResult(
+                triggered=True,
+                change_score=0.9,
+                event_type="global_layout_shift",
+                reason="overlay_open",
+                is_global_shift=True,
+                region=NormalizedBox(x1=0.0, y1=0.0, x2=1.0, y2=1.0, region_id="global_frame"),
+                regions=[NormalizedBox(x1=0.0, y1=0.0, x2=1.0, y2=1.0, region_id="global_frame")],
+            )
+
+    class _OneFrame960Source:
+        recording_id = "rec_global_shift"
+        duration_ms = 500
+
+        def frames(self) -> Iterator[LoadedFrame]:
+            yield _frame(0, np.full((600, 960, 3), 80, dtype=np.uint8))
+
+    out = tmp_path / "out_global"
+    res = ReplayRunner(
+        policy=_GlobalShiftPolicy(),
+        clock=FakeClock(0),
+        save_foveated_crops=True,
+        foveated_global_width=320,
+    ).run(_OneFrame960Source(), out_dir=out)
+
+    pkt = res.functional.packets[0]
+    assert pkt.task_context["export_mode"] == "global_shift_full"
+    assert pkt.task_context["foveated_pixel_ratio"] == 1.0
+    assert pkt.roi_refs == []
+    assert pkt.global_context_ref.endswith("_global_full.png")
+    saved = Image.open(out / pkt.global_context_ref)
+    assert saved.size == (960, 600)
+
+
+def test_runner_high_roi_coverage_falls_back_to_native_full_frame(tmp_path: Path) -> None:
+    """Blind-test F062/F152 fix: high ROI union (>=0.85) falls back to single native full frame (<=1.0)."""
+
+    class _HugeRoiPolicy:
+        policy_id = "huge_roi_stub"
+
+        def config_dict(self) -> dict:
+            return {"policy_id": self.policy_id}
+
+        def reset(self) -> None:
+            pass
+
+        def evaluate(self, loaded: LoadedFrame, attention=None) -> TriggerResult:
+            box = NormalizedBox(x1=0.05, y1=0.0, x2=1.0, y2=1.0, region_id="huge_0")
+            return TriggerResult(
+                triggered=True,
+                change_score=0.6,
+                event_type="hybrid_focus_change",
+                reason="large_local_change",
+                is_global_shift=False,
+                region=box,
+                regions=[box],
+            )
+
+    class _OneFrameSource:
+        recording_id = "rec_huge"
+        duration_ms = 500
+
+        def frames(self) -> Iterator[LoadedFrame]:
+            yield _frame(0, np.full((300, 480, 3), 50, dtype=np.uint8))
+
+    out = tmp_path / "out_huge"
+    res = ReplayRunner(
+        policy=_HugeRoiPolicy(),
+        clock=FakeClock(0),
+        save_foveated_crops=True,
+        foveated_global_width=160,
+    ).run(_OneFrameSource(), out_dir=out)
+
+    pkt = res.functional.packets[0]
+    assert pkt.task_context["export_mode"] == "full_frame_fallback"
+    assert pkt.task_context["foveated_pixel_ratio"] == 1.0
+    assert pkt.roi_refs == []
+    assert pkt.global_context_ref.endswith("_global_full.png")
+    assert Image.open(out / pkt.global_context_ref).size == (480, 300)
+
+
+def test_runner_export_roi_padding_and_narrow_gap_merge(tmp_path: Path) -> None:
+    """Blind-test E07 fix: export padding + narrow-gap merge closes split card gap without merging distant ROI."""
+
+    class _SplitCardPolicy:
+        policy_id = "split_card_stub"
+
+        def config_dict(self) -> dict:
+            return {"policy_id": self.policy_id}
+
+        def reset(self) -> None:
+            pass
+
+        def evaluate(self, loaded: LoadedFrame, attention=None) -> TriggerResult:
+            # Mirrors E07 (f0133): roi0 & roi1 split by 1 grid row across central card; roi2 is far right
+            r0 = NormalizedBox(x1=0.1, y1=0.166667, x2=0.6, y2=0.583333, region_id="hybrid_roi_0")
+            r1 = NormalizedBox(x1=0.35, y1=0.666667, x2=0.6, y2=1.0, region_id="hybrid_roi_1")
+            r2 = NormalizedBox(x1=0.8, y1=0.666667, x2=1.0, y2=0.916667, region_id="hybrid_roi_2")
+            return TriggerResult(
+                triggered=True,
+                change_score=0.4,
+                event_type="hybrid_focus_change",
+                reason="split_rois",
+                is_global_shift=False,
+                region=r0,
+                regions=[r0, r1, r2],
+            )
+
+    class _OneFrame960Source:
+        recording_id = "rec_split"
+        duration_ms = 500
+
+        def frames(self) -> Iterator[LoadedFrame]:
+            yield _frame(0, np.full((600, 960, 3), 40, dtype=np.uint8))
+
+    out = tmp_path / "out_split"
+    res = ReplayRunner(
+        policy=_SplitCardPolicy(),
+        clock=FakeClock(0),
+        save_foveated_crops=True,
+        foveated_global_width=320,
+    ).run(_OneFrame960Source(), out_dir=out)
+
+    pkt = res.functional.packets[0]
+    ctx = pkt.task_context
+    assert ctx["export_mode"] == "foveated_thumb_plus_rois"
+    # Raw trigger ROIs remain untouched (3), while exported crops merge r0+r1 into 1 and keep r2 separate (2)
+    assert len(ctx["attention_regions"]) == 3
+    assert len(ctx["export_rois"]) == 2
+    assert len(pkt.roi_refs) == 2
+    # Merged r0+r1 spans continuously across the old y=[0.583, 0.667] gap and pads right edge past 0.60
+    merged_box = ctx["export_rois"][0]
+    assert merged_box["y1"] < 0.166667 and merged_box["y2"] == 1.0
+    assert merged_box["x2"] > 0.6
+    assert ctx["foveated_pixel_ratio"] < 1.0
 
 
 def test_hybrid_attention_passes_both_golden_fixtures() -> None:

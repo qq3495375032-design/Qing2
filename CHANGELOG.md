@@ -8,6 +8,24 @@ Every change to this repository MUST append an entry here with:
 
 ---
 
+## [v0.2.0-p2-export-fix] — 2026-12-03
+
+- **Motivation / Source**: Gemini × GPT 8-pair double-blind reading test on `sts2_combat_02` uncovered two concrete foveated export bugs in `ReplayRunner` (while keeping `hybrid_attention_v1` trigger parameters frozen): (1) E05 (`is_global_shift=True`) reported `foveated_pixel_ratio=1.0` yet still exported a 320px thumbnail (`0/10` cards readable by both models), and high-coverage ROI frames (`>=85%`) wasted up to `111.1%` pixels exporting both a 320px thumb and near-full ROIs; (2) tight grid-aligned ROIs clipped edge numbers (`5/`, `4/`) and split E07's central card description across a 1-row gap between `roi0` and `roi1`.
+- **Added**:
+  - `_prepare_export_rois()` in `src/ava_core/replay/runner.py`: post-trigger export-only ROI safety padding (`foveated_roi_pad_ratio=0.025`) and narrow-gap neighbor merging (`foveated_roi_merge_gap_ratio=0.04`).
+  - `export_mode` (`global_shift_full`, `full_frame_fallback`, `foveated_thumb_plus_rois`, `full_frame_default`) and `export_rois` fields in packet `task_context`.
+  - 3 dedicated regression tests in `tests/unit/test_hybrid_attention.py` (`test_runner_global_shift_exports_native_full_res_not_320px`, `test_runner_high_roi_coverage_falls_back_to_native_full_frame`, `test_runner_export_roi_padding_and_narrow_gap_merge`).
+- **Changed**:
+  - `src/ava_core/replay/runner.py`: Export native full-resolution frames (`_global_full.png`, `roi_refs=[]`, `foveated_pixel_ratio=1.0`) whenever `is_global_shift=True` or exported ROI union exceeds `foveated_full_frame_fallback_ratio` (`0.85`) / `thumb+union >= full_px`, guaranteeing `foveated_pixel_ratio <= 1.0`. Trigger policy detection logic (`hybrid_attention_v1`) remains 100% untouched/frozen.
+  - `tests/unit/test_hybrid_attention.py`: Isolated raw overlap union test with explicit `pad=0.0, merge_gap=-1.0`.
+  - `CHANGELOG.md`: Recorded export-layer bugfix milestone.
+- **Removed**:
+  - None.
+- **Verification**: Local `pytest -v` (40/40 passed in 3.81s); `sts2_combat_02` replay verified identical frozen trigger metrics (`hybrid_attention_v1`: 36 triggers, 25/25 TP, 0 FN, 7 FP, F1=0.877) with visual verification of E04 (`5/5` intact), E05 (native 960x600 Draw Pile), E07 (merged `roi0` capturing Anger full text + player block `10` + enemy `4/4`), and `max(foveated_pixel_ratio)=1.0000` (down from `1.1111`); GitHub Actions Ubuntu CI verified.
+- **Rollback Anchor**: Check out tag `v0.2.0-p2-hybrid` (`30c3c24`) or revert this commit.
+
+---
+
 ## [v0.2.0-p2-hybrid] — 2026-12-03
 
 - **Motivation / Source**: GPT Stage-2 review requested a 5th pluggable strategy (`hybrid_attention_v1`) combining Adaptive Attention's flicker suppression + global fast path with PixelDiff's local stability debounce + nearby ROI merging, plus fixing overlapping ROI pixel double-counting in `ReplayRunner`.
