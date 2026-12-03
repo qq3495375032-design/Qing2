@@ -1,0 +1,49 @@
+{
+  "cassette_id": "golden_sample_cassette_v1",
+  "schema_version": "0.2.0",
+  "provider_id": "recorded_manual_subscription",
+  "model_id": "gemini-pro-manual-sample",
+  "recorded_note": "historical_recorded_replay_not_ground_truth",
+  "entries": [
+    {
+      "match_request_id": "req:rec_game_screen_demo_001:pkt000001",
+      "match_prompt_hash": "cb932ef812326cee8015bdaf2874b4230b65cf9e8dbcddd034d7974c8a085cbe",
+      "match_input_refs": [
+        "frame_0009.png"
+      ],
+      "response": {
+        "provider_id": "recorded_manual_subscription",
+        "model_id": "gemini-pro-manual-sample",
+        "request_id": "req:rec_game_screen_demo_001:pkt000001",
+        "schema_version": "0.2.0",
+        "prompt_hash": "cb932ef812326cee8015bdaf2874b4230b65cf9e8dbcddd034d7974c8a085cbe",
+        "input_refs": [
+          "frame_0009.png"
+        ],
+        "output_text": "First card removed from hand and enemy changed color.",
+        "output_structured": {
+          "observed_facts": [
+            "card_slot_0_empty",
+            "energy_orb_dimmed"
+          ],
+          "inferred_state": {
+            "turn_action": "attack_played"
+          },
+          "unknowns": [
+            "exact_damage_number"
+          ]
+        },
+        "usage_metadata": {
+          "input_tokens": null,
+          "output_tokens": null,
+          "estimated_cost_usd": 0.0,
+          "vram_peak_mb": null,
+          "notes": "recorded_fixture"
+        },
+        "latency_ms": null,
+        "error": null,
+        "is_recorded_replay": true
+      }
+    }
+  ]
+}

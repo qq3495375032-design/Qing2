@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local datasets, raw recordings, and experiment outputs
+datasets/
+runs/
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.db
+*.sqlite
+*.sqlite3
+
+# Secrets & environment files (never commit API keys or credentials)
+.env
+.env.*
+*.key
+*.pem
+credentials.json
+token.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

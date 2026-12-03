@@ -1,0 +1,107 @@
+{
+  "dataset_id": "ava_golden_real_video",
+  "dataset_version": "0.2.0",
+  "annotation_schema_version": "0.2.0",
+  "recording_id": "rec_real_video_demo_001",
+  "domain": "real_video",
+  "temporal_tolerance_ms": 500,
+  "spatial_match_rule": {
+    "mode": "iou",
+    "threshold": 0.25
+  },
+  "merge_gap_ms": 300,
+  "annotations": [
+    {
+      "annotation_id": "rv_neg_flicker_01",
+      "recording_id": "rec_real_video_demo_001",
+      "domain": "real_video",
+      "annotator_source": "synthetic_gt_v1",
+      "frame_start": 1,
+      "frame_end": 4,
+      "timestamp_start_ms": 250,
+      "timestamp_end_ms": 1000,
+      "event_type": "global_lighting_flicker",
+      "region": null,
+      "expected_detection": false,
+      "importance": "low",
+      "ground_truth_summary": "Sustained 1s global exposure/lighting shift without object motion.",
+      "ambiguity_note": ""
+    },
+    {
+      "annotation_id": "rv_pos_notebook_01",
+      "recording_id": "rec_real_video_demo_001",
+      "domain": "real_video",
+      "annotator_source": "synthetic_gt_v1",
+      "frame_start": 6,
+      "frame_end": 7,
+      "timestamp_start_ms": 1500,
+      "timestamp_end_ms": 1750,
+      "event_type": "object_placed",
+      "region": {
+        "x1": 0.625,
+        "y1": 0.2222222222222222,
+        "x2": 0.9,
+        "y2": 0.6,
+        "region_id": null
+      },
+      "expected_detection": true,
+      "importance": "high",
+      "ground_truth_summary": "Notebook placed on right side of desk.",
+      "ambiguity_note": ""
+    },
+    {
+      "annotation_id": "rv_neg_flicker_02",
+      "recording_id": "rec_real_video_demo_001",
+      "domain": "real_video",
+      "annotator_source": "synthetic_gt_v1",
+      "frame_start": 10,
+      "frame_end": 13,
+      "timestamp_start_ms": 2500,
+      "timestamp_end_ms": 3250,
+      "event_type": "global_lighting_flicker",
+      "region": null,
+      "expected_detection": false,
+      "importance": "low",
+      "ground_truth_summary": "Sustained 1s global dimming with stationary objects.",
+      "ambiguity_note": ""
+    },
+    {
+      "annotation_id": "rv_pos_toolbox_02",
+      "recording_id": "rec_real_video_demo_001",
+      "domain": "real_video",
+      "annotator_source": "synthetic_gt_v1",
+      "frame_start": 15,
+      "frame_end": 16,
+      "timestamp_start_ms": 3750,
+      "timestamp_end_ms": 4000,
+      "event_type": "object_placed",
+      "region": {
+        "x1": 0.2875,
+        "y1": 0.6,
+        "x2": 0.575,
+        "y2": 0.9111111111111111,
+        "region_id": null
+      },
+      "expected_detection": true,
+      "importance": "high",
+      "ground_truth_summary": "Dark toolbox placed on lower-center desk.",
+      "ambiguity_note": ""
+    },
+    {
+      "annotation_id": "rv_neg_flicker_03",
+      "recording_id": "rec_real_video_demo_001",
+      "domain": "real_video",
+      "annotator_source": "synthetic_gt_v1",
+      "frame_start": 20,
+      "frame_end": 23,
+      "timestamp_start_ms": 5000,
+      "timestamp_end_ms": 5750,
+      "event_type": "global_lighting_flicker",
+      "region": null,
+      "expected_detection": false,
+      "importance": "low",
+      "ground_truth_summary": "Sustained 1s global brightening near end of clip.",
+      "ambiguity_note": ""
+    }
+  ]
+}

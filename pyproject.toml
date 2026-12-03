@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ava-core"
+version = "0.2.0"
+description = "Adaptive Vision Agent (AVA) - Headless, replayable visual event and cognitive architecture experiment platform"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.6,<3.0",
+    "numpy>=1.26",
+    "pillow>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+video = [
+    "opencv-python-headless>=4.9",
+]
+windows = [
+    "keyring>=25.0",
+]
+
+[project.scripts]
+ava = "ava_core.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit", "tests/replay"]
+addopts = "-q"
+markers = [
+    "live_video: tests requiring real video file decoding via optional [video] dependencies",
+    "live_windows: tests requiring a live Windows desktop environment",
+    "local_vlm: tests requiring a local GPU VLM runtime",
+    "live_api: tests requiring explicitly authorized paid cloud API credentials",
+]
