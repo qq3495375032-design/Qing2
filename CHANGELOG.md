@@ -8,6 +8,27 @@ Every change to this repository MUST append an entry here with:
 
 ---
 
+## [v0.2.0-p2-win-tools] — 2026-12-03
+
+- **Motivation / Source**: Stage 2 kickoff following Phase 1 CI sign-off (v0.2.0-p1-ci): add isolated Windows capture/recording/normalization/labeling tools and hardware probe (Revision 3), plus close GPT's Stage-1 no-network runtime verification debt.
+- **Added**:
+  - `src/ava_platform/windows/hardware_probe.py`: GPU VRAM, driver, RAM, CPU, and local inference runtime probe.
+  - `src/ava_platform/windows/live_capture.py`: Zero-injection Win32 `PrintWindow(PW_RENDERFULLCONTENT)` `LiveWindowSource` implementing `FrameSource` with resize and `PrivacyMask`.
+  - `src/ava_platform/windows/recorder.py`: Records any Windows desktop window directly into normalized PNGs + `manifest.json`.
+  - `src/ava_platform/windows/video_normalizer.py`: Converts raw MP4/MOV/MKV videos into normalized PNGs + `manifest.json` (`ffmpeg` or optional OpenCV backend).
+  - `src/ava_platform/windows/labeler.py`: Zero-extra-dependency Tkinter keyboard-shortcut sparse/exhaustive annotation tool.
+  - `src/ava_platform/windows/cli.py`: `python -m ava_platform.windows.cli` (`probe`, `list-windows`, `record`, `normalize-video`, `label`).
+  - `tests/unit/test_no_network.py`: Runtime socket/urllib guard proving `ava_core` replay/providers/evaluator perform zero outbound network calls.
+- **Changed**:
+  - `src/ava_platform/windows/__init__.py`: Exported hardware probe helpers.
+  - `CHANGELOG.md`: Recorded Stage 2 Step 2.1 additions.
+- **Removed**:
+  - None.
+- **Verification**: Local `pytest -v` (27/27 passed), live `ava_platform.windows.cli probe` & `list-windows` verified on Windows + RTX 5060 Laptop GPU (8151 MiB VRAM), and GitHub Actions Ubuntu CI verified.
+- **Rollback Anchor**: Check out tag `v0.2.0-p1-ci` (`64cae22`) or revert this commit.
+
+---
+
 ## [v0.2.0-p1-ci] — 2026-12-03
 
 - **Motivation / Source**: Agreed between user, GPT, and Gemini to run automated headless Linux regression (`ubuntu-24.04`, Python 3.11, `permissions: contents: read`) on GitHub Actions and preserve dual-domain `ava compare` reports on every push/PR without paid APIs.
