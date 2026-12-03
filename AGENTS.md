@@ -27,6 +27,11 @@ This repository implements **AVA (Adaptive Vision Agent)** following `docs/SPEC_
    - Only implement the 7 frozen Phase-1 contracts (`Frame`, `Event`, `AttentionDecision`, `EvidencePacket`, `ProviderRequest/Response`, `TraceRecord`, `Annotation`/`DatasetAnnotationBundle`).
    - Do not add unused scaffolding for Phase-3/4 features (desktop GUI, TS SDK, live streaming, online calibration, auto rule-downgrade).
 
+6. **Mandatory Change Tracking & Rollback Discipline**:
+   - Keep commits atomic (one logical feature or fix per commit, using clear prefixes like `feat:`, `fix:`, `test:`, `docs:`).
+   - Every behavioral change (add / edit / delete) MUST append an entry to `CHANGELOG.md` listing Motivation/Source, exact Added/Changed/Removed files, verification command output, and rollback anchor.
+   - Never rewrite or force-push `main` history; prefer feature/fix branches or PRs for larger changes and tag verified milestones (`v0.2.x-...`) so any regression can be rolled back cleanly.
+
 ## Single-Command Verification
 
 ```bash
