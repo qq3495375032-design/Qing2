@@ -8,6 +8,23 @@ Every change to this repository MUST append an entry here with:
 
 ---
 
+## [v0.2.0-p2-hybrid] — 2026-12-03
+
+- **Motivation / Source**: GPT Stage-2 review requested a 5th pluggable strategy (`hybrid_attention_v1`) combining Adaptive Attention's flicker suppression + global fast path with PixelDiff's local stability debounce + nearby ROI merging, plus fixing overlapping ROI pixel double-counting in `ReplayRunner`.
+- **Added**:
+  - `HybridAttentionV1Trigger` (`hybrid_attention_v1`) and `_merge_nearby_boxes` in `src/ava_core/perception/triggers.py`.
+  - `tests/unit/test_hybrid_attention.py`: 7 tests covering GPT's 6 scenarios (consecutive card plays, multi-stage animation collapse, rapid draw-pile open/close fast path, enemy intent ROI, map/reward transitions, both golden fixtures) + ROI overlap union pixel ratio check.
+- **Changed**:
+  - `src/ava_core/replay/runner.py`: Computed exact ROI pixel footprint via `(H, W)` boolean union mask (`roi_union_pixel_ratio` alongside `roi_raw_sum_pixel_ratio`) so overlapping ROIs are never double-counted in `foveated_pixel_ratio`.
+  - `src/ava_core/perception/__init__.py`, `src/ava_core/cli.py`, `.github/workflows/ci.yml`: Registered `hybrid_attention_v1` in CLI and CI 5-way comparison.
+  - `CHANGELOG.md`: Recorded `hybrid_attention_v1` milestone.
+- **Removed**:
+  - None.
+- **Verification**: Local `pytest -v` (37/37 passed); real `sts2_combat_02` 5-way benchmark recorded (`hybrid_attention_v1`: 36 triggers / 79.1% compression / 25/25 TP / 0 FN / 7 FP / F1=0.877 / 1000ms median latency / 70.8% avg foveated pixel ratio via union mask); GitHub Actions Ubuntu CI verified.
+- **Rollback Anchor**: Check out tag `v0.2.0-p2-adaptive-attention` (`ce32c00`) or revert this commit.
+
+---
+
 ## [v0.2.0-p2-adaptive-attention] — 2026-12-03
 
 - **Motivation / Source**: Pull forward user's core foveated-vision / VFX-suppression mechanism as a pluggable 4th policy (`adaptive_attention`) and benchmark it head-to-head against `fixed`, `pixel_diff`, and `noise_tolerant` on real STS2 combat (`sts2_combat_02`, 172 frames) plus built-in dual-domain golden fixtures.

@@ -167,7 +167,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ava", description="AVA Phase-1 headless replay & eval CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    policy_choices = ["fixed", "pixel_diff", "noise_tolerant", "adaptive_attention"]
+    policy_choices = [
+        "fixed",
+        "pixel_diff",
+        "noise_tolerant",
+        "adaptive_attention",
+        "hybrid_attention_v1",
+    ]
 
     p_rep = sub.add_parser("replay", help="Run a deterministic replay on a normalized manifest")
     p_rep.add_argument("--manifest", required=True)
@@ -193,7 +199,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp = sub.add_parser("compare", help="Compare multiple trigger policies on the same manifest")
     p_cmp.add_argument("--manifest", required=True)
     p_cmp.add_argument("--annotations", required=True)
-    p_cmp.add_argument("--policies", default="fixed,pixel_diff,noise_tolerant,adaptive_attention")
+    p_cmp.add_argument(
+        "--policies",
+        default="fixed,pixel_diff,noise_tolerant,adaptive_attention,hybrid_attention_v1",
+    )
     p_cmp.add_argument("--seed", type=int, default=0)
     p_cmp.add_argument("--out", default=None)
     p_cmp.add_argument("--save-foveated", action="store_true", help="Export low-res global + HQ ROI crops")

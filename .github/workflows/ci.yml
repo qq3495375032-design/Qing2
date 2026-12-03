@@ -38,7 +38,7 @@ jobs:
           ava compare \
             --manifest fixtures/game_screen_demo/manifest.json \
             --annotations fixtures/game_screen_demo/annotations.json \
-            --policies fixed,pixel_diff,noise_tolerant,adaptive_attention \
+            --policies fixed,pixel_diff,noise_tolerant,adaptive_attention,hybrid_attention_v1 \
             --out ci_reports/game_screen
 
       - name: Compare trigger policies on real_video_demo fixture
@@ -46,7 +46,7 @@ jobs:
           ava compare \
             --manifest fixtures/real_video_demo/manifest.json \
             --annotations fixtures/real_video_demo/annotations.json \
-            --policies fixed,pixel_diff,noise_tolerant,adaptive_attention \
+            --policies fixed,pixel_diff,noise_tolerant,adaptive_attention,hybrid_attention_v1 \
             --out ci_reports/real_video
 
       - name: Publish comparison tables to GitHub Step Summary

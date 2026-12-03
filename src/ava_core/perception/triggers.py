@@ -408,10 +408,63 @@ class NoiseTolerantMotionTrigger:
         )
 
 
+def _merge_nearby_boxes(
+    boxes: list[NormalizedBox],
+    merge_margin: float = 0.06,
+    max_rois: int = 3,
+) -> list[NormalizedBox]:
+    """Iteratively merge overlapping or nearby NormalizedBoxes to avoid fragmented crops."""
+    if len(boxes) <= 1:
+        return list(boxes)
+
+    current = [(b.x1, b.y1, b.x2, b.y2) for b in boxes]
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        next_list: list[tuple[float, float, float, float]] = []
+        used = [False] * len(current)
+        for i in range(len(current)):
+            if used[i]:
+                continue
+            x1, y1, x2, y2 = current[i]
+            used[i] = True
+            for j in range(i + 1, len(current)):
+                if used[j]:
+                    continue
+                ox1, oy1, ox2, oy2 = current[j]
+                if (
+                    x1 - merge_margin <= ox2
+                    and ox1 <= x2 + merge_margin
+                    and y1 - merge_margin <= oy2
+                    and oy1 <= y2 + merge_margin
+                ):
+                    x1 = min(x1, ox1)
+                    y1 = min(y1, oy1)
+                    x2 = max(x2, ox2)
+                    y2 = max(y2, oy2)
+                    used[j] = True
+                    merged_any = True
+            next_list.append((x1, y1, x2, y2))
+        current = next_list
+
+    current.sort(key=lambda b: (-((b[2] - b[0]) * (b[3] - b[1])), b[1], b[0]))
+    return [
+        NormalizedBox(
+            x1=round(b[0], 6),
+            y1=round(b[1], 6),
+            x2=round(b[2], 6),
+            y2=round(b[3], 6),
+            region_id=f"hybrid_roi_{idx}",
+        )
+        for idx, b in enumerate(current[:max_rois])
+    ]
+
+
 def _extract_grid_components(
     active: np.ndarray,
     max_rois: int = 3,
     pad_cells: int = 1,
+    min_component_cells: int = 1,
 ) -> list[NormalizedBox]:
     """Group active grid cells into up to max_rois tight padded NormalizedBox ROIs (8-connected)."""
     rows, cols = active.shape
@@ -449,8 +502,12 @@ def _extract_grid_components(
             components.append((count, r_min, c_min, r_max, c_max))
 
     components.sort(key=lambda item: (-item[0], item[1], item[2]))
+    filtered = [c for c in components if c[0] >= min_component_cells]
+    if not filtered and components:
+        filtered = [components[0]]
+
     boxes: list[NormalizedBox] = []
-    for idx, (_cnt, r0, c0, r1, c1) in enumerate(components[:max_rois]):
+    for idx, (_cnt, r0, c0, r1, c1) in enumerate(filtered[: max_rois * 2]):
         pr0 = max(0, r0 - pad_cells)
         pc0 = max(0, c0 - pad_cells)
         pr1 = min(rows, r1 + 1 + pad_cells)
@@ -464,7 +521,7 @@ def _extract_grid_components(
                 region_id=f"focus_roi_{idx}",
             )
         )
-    return boxes
+    return boxes[:max_rois]
 
 
 class AdaptiveAttentionTrigger:
@@ -665,6 +722,282 @@ class AdaptiveAttentionTrigger:
         )
 
 
+class HybridAttentionV1Trigger:
+    """Strategy E (hybrid_attention_v1): 4-layer hybrid combining Adaptive Attention + PixelDiff stability.
+
+    Layer 1: Illumination-normalized structure grid + 0-delay global layout shift fast path.
+    Layer 2: Unsupervised transient flicker heat map suppressing breathing/VFX noise.
+    Layer 3: Local frame-to-frame stabilization debounce preventing multi-stage animation repeats
+             without inflating cooldown to suppress genuinely rapid consecutive actions.
+    Layer 4: Min-area component filtering + nearby/overlapping ROI box merging + compact cooldown.
+    """
+
+    def __init__(
+        self,
+        grid_rows: int = 12,
+        grid_cols: int = 20,
+        block_diff_threshold: float = 0.085,
+        step_stable_threshold: float = 0.045,
+        max_moving_blocks_when_stable: int = 3,
+        min_changed_blocks: int = 4,
+        stability_frames: int = 1,
+        max_wait_frames: int = 4,
+        global_shift_fraction: float = 0.35,
+        cooldown_ms: int = 400,
+        global_cooldown_ms: int = 250,
+        heat_increment: float = 0.30,
+        heat_decay: float = 0.94,
+        heat_suppression: float = 0.65,
+        min_component_cells: int = 2,
+        roi_merge_margin: float = 0.06,
+        max_rois: int = 3,
+        roi_pad_cells: int = 1,
+    ) -> None:
+        if grid_rows < 2 or grid_cols < 2:
+            raise ValueError("grid dimensions must be >= 2")
+        self.grid_rows = int(grid_rows)
+        self.grid_cols = int(grid_cols)
+        self.block_diff_threshold = float(block_diff_threshold)
+        self.step_stable_threshold = float(step_stable_threshold)
+        self.max_moving_blocks_when_stable = int(max_moving_blocks_when_stable)
+        self.min_changed_blocks = int(min_changed_blocks)
+        self.stability_frames = int(stability_frames)
+        self.max_wait_frames = int(max_wait_frames)
+        self.global_shift_fraction = float(global_shift_fraction)
+        self.cooldown_ms = int(cooldown_ms)
+        self.global_cooldown_ms = int(global_cooldown_ms)
+        self.heat_increment = float(heat_increment)
+        self.heat_decay = float(heat_decay)
+        self.heat_suppression = float(heat_suppression)
+        self.min_component_cells = int(min_component_cells)
+        self.roi_merge_margin = float(roi_merge_margin)
+        self.max_rois = int(max_rois)
+        self.roi_pad_cells = int(roi_pad_cells)
+        self.reset()
+
+    @property
+    def policy_id(self) -> str:
+        return "hybrid_attention_v1"
+
+    def config_dict(self) -> dict[str, Any]:
+        return {
+            "policy_id": self.policy_id,
+            "grid_rows": self.grid_rows,
+            "grid_cols": self.grid_cols,
+            "block_diff_threshold": self.block_diff_threshold,
+            "step_stable_threshold": self.step_stable_threshold,
+            "max_moving_blocks_when_stable": self.max_moving_blocks_when_stable,
+            "min_changed_blocks": self.min_changed_blocks,
+            "stability_frames": self.stability_frames,
+            "max_wait_frames": self.max_wait_frames,
+            "global_shift_fraction": self.global_shift_fraction,
+            "cooldown_ms": self.cooldown_ms,
+            "global_cooldown_ms": self.global_cooldown_ms,
+            "heat_increment": self.heat_increment,
+            "heat_decay": self.heat_decay,
+            "heat_suppression": self.heat_suppression,
+            "min_component_cells": self.min_component_cells,
+            "roi_merge_margin": self.roi_merge_margin,
+            "max_rois": self.max_rois,
+            "roi_pad_cells": self.roi_pad_cells,
+        }
+
+    def reset(self) -> None:
+        self._ref_grid: np.ndarray | None = None
+        self._prev_grid: np.ndarray | None = None
+        self._prev_deviated: np.ndarray | None = None
+        self._flicker_heat: np.ndarray | None = None
+        self._pending: bool = False
+        self._wait_frames: int = 0
+        self._stable_streak: int = 0
+        self._last_trigger_ms: int | None = None
+
+    def _compute_structure_grid(self, image: np.ndarray) -> np.ndarray:
+        arr = image.astype(np.float32) / 255.0
+        h, w = arr.shape[:2]
+        r_edges = np.linspace(0, h, self.grid_rows + 1, dtype=int)
+        c_edges = np.linspace(0, w, self.grid_cols + 1, dtype=int)
+        grid = np.zeros((self.grid_rows, self.grid_cols, 3), dtype=np.float32)
+        for r in range(self.grid_rows):
+            r0, r1 = int(r_edges[r]), max(int(r_edges[r]) + 1, int(r_edges[r + 1]))
+            for c in range(self.grid_cols):
+                c0, c1 = int(c_edges[c]), max(int(c_edges[c]) + 1, int(c_edges[c + 1]))
+                grid[r, c] = arr[r0:r1, c0:c1].mean(axis=(0, 1))
+        return grid - grid.mean(axis=(0, 1), keepdims=True)
+
+    def evaluate(
+        self,
+        loaded: LoadedFrame,
+        attention: AttentionDecision | None = None,
+    ) -> TriggerResult:
+        ts = loaded.frame.timestamp_relative_ms
+        cur = self._compute_structure_grid(loaded.image)
+
+        if self._ref_grid is None or self._prev_grid is None:
+            self._ref_grid = cur
+            self._prev_grid = cur
+            self._prev_deviated = np.zeros((self.grid_rows, self.grid_cols), dtype=bool)
+            self._flicker_heat = np.zeros((self.grid_rows, self.grid_cols), dtype=np.float32)
+            return TriggerResult(triggered=False, change_score=0.0, reason="reference_initialized")
+
+        assert self._prev_deviated is not None
+        assert self._flicker_heat is not None
+
+        raw_diff = np.abs(cur - self._ref_grid).mean(axis=2)
+        step_diff = np.abs(cur - self._prev_grid).mean(axis=2)
+        self._prev_grid = cur
+
+        raw_deviated = raw_diff >= self.block_diff_threshold
+        total_cells = self.grid_rows * self.grid_cols
+        raw_fraction = float(raw_deviated.sum()) / float(total_cells)
+
+        # Layer 2: Update transient flicker heat map
+        reverted = self._prev_deviated & (~raw_deviated)
+        self._flicker_heat = np.clip(
+            self._flicker_heat * self.heat_decay + reverted.astype(np.float32) * self.heat_increment,
+            0.0,
+            1.0,
+        )
+        self._prev_deviated = raw_deviated
+
+        # Layer 1 Fast Path: Global layout shift bypasses stability wait immediately
+        if raw_fraction >= self.global_shift_fraction:
+            score = float(raw_diff[raw_deviated].mean()) if raw_deviated.any() else float(raw_diff.max())
+            if self._last_trigger_ms is not None and (ts - self._last_trigger_ms) < self.global_cooldown_ms:
+                return TriggerResult(
+                    triggered=False,
+                    change_score=round(score, 6),
+                    reason="global_shift_cooldown_active",
+                )
+            self._ref_grid = cur
+            self._pending = False
+            self._wait_frames = 0
+            self._stable_streak = 0
+            self._prev_deviated.fill(False)
+            self._last_trigger_ms = ts
+            full_box = NormalizedBox(x1=0.0, y1=0.0, x2=1.0, y2=1.0, region_id="global_frame")
+            return TriggerResult(
+                triggered=True,
+                change_score=round(score, 6),
+                event_type="global_layout_shift",
+                reason=f"global_fast_path(fraction={raw_fraction:.2f})",
+                region=full_box,
+                regions=[full_box],
+                region_ids=["global_frame"],
+                attribution_candidates=["overlay_or_scene_transition"],
+                is_global_shift=True,
+            )
+
+        weights = np.clip(1.0 - self.heat_suppression * self._flicker_heat, 0.25, 1.0)
+        weighted_diff = raw_diff * weights
+        active_mask = weighted_diff >= self.block_diff_threshold
+        active_count = int(active_mask.sum())
+        moving_count = int((step_diff >= self.step_stable_threshold).sum())
+        score = float(weighted_diff[active_mask].mean()) if active_count > 0 else float(weighted_diff.max())
+
+        # Layer 3: Localized stabilization debounce
+        if not self._pending:
+            if active_count >= self.min_changed_blocks:
+                self._pending = True
+                self._wait_frames = 1
+                self._stable_streak = 0
+                if self.stability_frames <= 0:
+                    return self._emit_local(ts, cur, active_mask, active_count, score, "immediate_local")
+                return TriggerResult(
+                    triggered=False,
+                    change_score=round(score, 6),
+                    reason=f"local_change_pending(blocks={active_count})",
+                )
+            return TriggerResult(
+                triggered=False,
+                change_score=round(score, 6),
+                reason=f"below_threshold(blocks={active_count})",
+            )
+
+        # Already pending local stabilization
+        self._wait_frames += 1
+        if active_count < self.min_changed_blocks:
+            # Reverted to reference before settling -> transient VFX/hover suppressed
+            self._pending = False
+            self._wait_frames = 0
+            self._stable_streak = 0
+            return TriggerResult(
+                triggered=False,
+                change_score=round(score, 6),
+                reason="transient_vfx_reverted",
+            )
+
+        if moving_count <= self.max_moving_blocks_when_stable:
+            self._stable_streak += 1
+        else:
+            self._stable_streak = 0
+
+        ready = self._stable_streak >= self.stability_frames or self._wait_frames >= self.max_wait_frames
+        if ready:
+            if self._last_trigger_ms is not None and (ts - self._last_trigger_ms) < self.cooldown_ms:
+                return TriggerResult(
+                    triggered=False,
+                    change_score=round(score, 6),
+                    reason="cooldown_active",
+                )
+            reason = (
+                f"hybrid_stabilized(blocks={active_count},wait={self._wait_frames})"
+                if self._stable_streak >= self.stability_frames
+                else f"hybrid_max_wait_flush(blocks={active_count},wait={self._wait_frames})"
+            )
+            return self._emit_local(ts, cur, active_mask, active_count, score, reason)
+
+        return TriggerResult(
+            triggered=False,
+            change_score=round(score, 6),
+            reason=f"waiting_local_stability(moving={moving_count},wait={self._wait_frames})",
+        )
+
+    def _emit_local(
+        self,
+        ts: int,
+        cur: np.ndarray,
+        active_mask: np.ndarray,
+        active_count: int,
+        score: float,
+        reason: str,
+    ) -> TriggerResult:
+        # Layer 4: Min-area component filter + nearby/overlapping ROI merge
+        raw_rois = _extract_grid_components(
+            active_mask,
+            max_rois=self.max_rois * 2,
+            pad_cells=self.roi_pad_cells,
+            min_component_cells=self.min_component_cells,
+        )
+        merged_rois = _merge_nearby_boxes(
+            raw_rois, merge_margin=self.roi_merge_margin, max_rois=self.max_rois
+        )
+        union_box = NormalizedBox(
+            x1=min(b.x1 for b in merged_rois),
+            y1=min(b.y1 for b in merged_rois),
+            x2=max(b.x2 for b in merged_rois),
+            y2=max(b.y2 for b in merged_rois),
+        )
+        self._ref_grid = cur
+        self._pending = False
+        self._wait_frames = 0
+        self._stable_streak = 0
+        assert self._prev_deviated is not None
+        self._prev_deviated.fill(False)
+        self._last_trigger_ms = ts
+        return TriggerResult(
+            triggered=True,
+            change_score=round(score, 6),
+            event_type="hybrid_focus_change",
+            reason=f"{reason},rois={len(merged_rois)}",
+            region=union_box,
+            regions=merged_rois,
+            region_ids=[b.region_id or f"hybrid_roi_{i}" for i, b in enumerate(merged_rois)],
+            attribution_candidates=["stabilized_persistent_focus_change"],
+            is_global_shift=False,
+        )
+
+
 def build_trigger_policy(name: str, **kwargs: Any) -> TriggerPolicy:
     """Factory creating a named trigger policy for CLI and experiments."""
     key = name.strip().lower()
@@ -676,6 +1009,9 @@ def build_trigger_policy(name: str, **kwargs: Any) -> TriggerPolicy:
         return NoiseTolerantMotionTrigger(**kwargs)
     if key == "adaptive_attention":
         return AdaptiveAttentionTrigger(**kwargs)
+    if key == "hybrid_attention_v1":
+        return HybridAttentionV1Trigger(**kwargs)
     raise ValueError(
-        f"Unknown trigger policy: {name!r}. Choose from: fixed, pixel_diff, noise_tolerant, adaptive_attention"
+        f"Unknown trigger policy: {name!r}. "
+        "Choose from: fixed, pixel_diff, noise_tolerant, adaptive_attention, hybrid_attention_v1"
     )

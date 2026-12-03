@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from ava_core import SCHEMA_VERSION, __version__
@@ -227,25 +228,35 @@ class ReplayRunner:
                         "is_global_shift": result.is_global_shift,
                     }
 
-                    # Compute foveated pixel budget ratio and optionally export low-res global + HQ ROI crops
+                    # Compute exact foveated pixel ratio using boolean union mask (prevents ROI overlap double-counting)
                     full_px = frame.width * frame.height
                     thumb_w = min(frame.width, self.foveated_global_width)
                     thumb_h = max(1, int(round(frame.height * (thumb_w / float(frame.width)))))
                     thumb_px = thumb_w * thumb_h
 
                     if focus_rois and not result.is_global_shift:
-                        roi_px_total = 0
+                        union_mask = np.zeros((frame.height, frame.width), dtype=bool)
+                        raw_roi_px_sum = 0
                         for r_idx, box in enumerate(focus_rois):
+                            x1 = max(0, min(frame.width - 1, int(round(box.x1 * frame.width))))
+                            y1 = max(0, min(frame.height - 1, int(round(box.y1 * frame.height))))
+                            x2 = max(x1 + 1, min(frame.width, int(round(box.x2 * frame.width))))
+                            y2 = max(y1 + 1, min(frame.height, int(round(box.y2 * frame.height))))
+                            union_mask[y1:y2, x1:x2] = True
                             crop_arr = crop_normalized_box(masked_image, box)
-                            roi_px_total += int(crop_arr.shape[0] * crop_arr.shape[1])
+                            raw_roi_px_sum += int(crop_arr.shape[0] * crop_arr.shape[1])
                             if self.save_foveated_crops and out_dir is not None:
                                 fov_dir = Path(out_dir) / "foveated"
                                 fov_dir.mkdir(parents=True, exist_ok=True)
                                 roi_name = f"ev{ev_seq:04d}_f{frame.source_frame_index:04d}_roi{r_idx}.png"
                                 Image.fromarray(crop_arr, mode="RGB").save(fov_dir / roi_name, format="PNG")
                                 roi_refs.append(f"foveated/{roi_name}")
-                        extra_ctx["foveated_pixel_ratio"] = round((thumb_px + roi_px_total) / float(full_px), 4)
+                        union_roi_px = int(union_mask.sum())
+                        extra_ctx["roi_union_pixel_ratio"] = round(union_roi_px / float(full_px), 4)
+                        extra_ctx["roi_raw_sum_pixel_ratio"] = round(raw_roi_px_sum / float(full_px), 4)
+                        extra_ctx["foveated_pixel_ratio"] = round((thumb_px + union_roi_px) / float(full_px), 4)
                     else:
+                        extra_ctx["roi_union_pixel_ratio"] = 1.0
                         extra_ctx["foveated_pixel_ratio"] = 1.0
 
                     if self.save_foveated_crops and out_dir is not None:
