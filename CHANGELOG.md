@@ -8,6 +8,28 @@ Every change to this repository MUST append an entry here with:
 
 ---
 
+## [feat/pluggable-fusion-v1] — 2026-12-04 (feature branch; first night hold-out failed on c62edf3 -> hardened; new unseen hold-out pending)
+
+- **Motivation / Source**: Project owner approved bounded fusion integration on a feature branch (keeping `main` frozen). First strict nighttime hold-out test on `c62edf3` (8 sealed 2 FPS 960x540 night clips) failed acceptance due to (1) 50/50 micro-jitter false-alarm flood in `ProtectedMicroROISentinel` and (2) 2 FPS cooldown bypass causing 80%–92% frame-by-frame packets on continuous traffic. Those 8 clips were reclassified as a diagnostic set, and Gemini × GPT aligned on a targeted hardening specification without expanding into full ASR.
+- **Added**:
+  - `src/ava_core/perception/visibility.py`: lightweight read-only optical & luminance quality diagnostics (`assess_optical_quality`: mean luminance, local contrast, `unobservable_dark_fraction`, `target_roi_dark_fraction`, `highlight_clipped_fraction`, textured-only `blur_indicator` + `blur_indicator_confidence`, `glare_or_bloom_indicator`, `observation_status`; never blocks perception branches).
+  - `src/ava_core/perception/fusion.py`: explicit three-profile configuration (`ui_stateful`, `fixed_camera_outdoor`, `handheld_moving`), cross-branch IoU clustering, heuristic priority ranking, time+frame dual cooldown with fragment-overlap guard, deterministic `max_rois=1` streak yielding, peripheral ranking, single authoritative export-plan budgeting (`unique_pixel_coverage_ratio` + `exported_payload_pixel_ratio`), `global_shift_full` / `full_frame_fallback` separation, and read-only optical quality metadata.
+  - `src/ava_core/perception/motion.py`: 8-connected BFS directional-motion branch with deterministic short tracks, global-discontinuity track reset, per-track Event Episode state machine (`building -> active -> closed`), and unified heartbeat/displacement update throttler.
+  - `src/ava_core/perception/protected_roi.py`: dual-channel micro-ROI sentinel (Channel A shift-invariant salient chromaticity + luma quantiles; Channel B +-2px context-aligned multi-scale 2x2 + 4x4 RGB spatial diffs), dual-threshold hysteresis, locked reference updates (no slow-ramp-absorbing EMA), `candidate_start_timestamp` backtracking, and short-window oscillation episode suppression.
+  - `tests/unit/test_fusion.py`: 26 deterministic unit and end-to-end tests covering P0/P1 boundaries, 9 night-hardening acceptance criteria, and 10 pinned `main` (`d668528`) canonical SHA-256 baseline golden hashes.
+- **Changed**:
+  - `src/ava_core/perception/triggers.py`: extended `TriggerResult` with optional `metadata` and `protected_regions`, preserving all five frozen baseline triggers unchanged.
+  - `src/ava_core/perception/__init__.py`: exported fusion components, branches, and `assess_optical_quality`.
+  - `src/ava_core/replay/runner.py`: consumes authoritative `export_plan` when provided, preserves `export_roi_mapping` & `protected_regions`, logs lightweight episode & optical-integrity summaries to `TraceRecord.resource_metrics` and `EvidencePacket.unknowns` only when `result.metadata` is non-empty, keeping all 5 frozen baselines byte-identical to `main`.
+- **Removed**: None.
+- **Verification**:
+  - Local & CI headless regression: `66/66 pytest` passed (including 10 pinned `main d668528` canonical SHA-256 golden hashes) + both `ava compare` fixture steps passed.
+  - Night diagnostic before/after (8 clips, reclassified from hold-out to diagnostic set): `traffic_light` ProtectedMicroROI dropped from `50/50 -> 8/50` (catching blink-OFF, yellow, and red transitions; 4 hits remain under >2px cumulative handheld drift); continuous traffic packets dropped 39%–49% (`41/51 -> 21/51`, `47/51 -> 24/51`); `assess_optical_quality` measured `p50=1.096ms / p95=1.468ms` on 414 real 960x540 frames and accurately flagged `rooftop_glare_blur` (41/50 glare/blur) and `obstacle` (57.5% dark unobservable).
+  - **Next unseen strict hold-out validation is PENDING.** PR #1 remains Draft and unmerged.
+- **Rollback Anchor**: `d668528b6afa0a51efa6418acb7f753c2d76f58a` / tag `v0.2.0-p2-export-fix`.
+ 
+---
+ 
 ## [v0.2.0-p2-export-fix] — 2026-12-03
 
 - **Motivation / Source**: Gemini × GPT 8-pair double-blind reading test on `sts2_combat_02` uncovered two concrete foveated export bugs in `ReplayRunner` (while keeping `hybrid_attention_v1` trigger parameters frozen): (1) E05 (`is_global_shift=True`) reported `foveated_pixel_ratio=1.0` yet still exported a 320px thumbnail (`0/10` cards readable by both models), and high-coverage ROI frames (`>=85%`) wasted up to `111.1%` pixels exporting both a 320px thumb and near-full ROIs; (2) tight grid-aligned ROIs clipped edge numbers (`5/`, `4/`) and split E07's central card description across a 1-row gap between `roi0` and `roi1`.

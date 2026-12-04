@@ -246,6 +246,38 @@ class ReplayRunner:
                         "reason": result.reason,
                     }
                 )
+                trace_metrics: dict[str, Any] = {"width": frame.width, "height": frame.height}
+                if result.metadata:
+                    if "scene_profile" in result.metadata:
+                        trace_metrics["fusion_profile"] = result.metadata["scene_profile"]
+                    if "profile_status" in result.metadata:
+                        trace_metrics["fusion_profile_status"] = result.metadata["profile_status"]
+                    if "observation_integrity" in result.metadata:
+                        trace_metrics["fusion_observation_integrity"] = result.metadata["observation_integrity"]
+                    if "observation_integrity_flags" in result.metadata:
+                        trace_metrics["fusion_observation_flags"] = list(
+                            result.metadata["observation_integrity_flags"]
+                        )
+                    eps = result.metadata.get("episodes")
+                    if isinstance(eps, list) and eps:
+                        trace_metrics["fusion_episodes"] = eps
+                    b_res = result.metadata.get("branch_results")
+                    if isinstance(b_res, dict):
+                        trace_metrics["fusion_branches_triggered"] = sorted(
+                            k for k, v in b_res.items() if isinstance(v, dict) and v.get("triggered")
+                        )
+                        trace_metrics["fusion_branches_skipped"] = sorted(
+                            k for k, v in b_res.items() if isinstance(v, dict) and not v.get("triggered")
+                        )
+                    if "suppressed_candidates" in result.metadata:
+                        trace_metrics["fusion_suppressed_count"] = len(result.metadata["suppressed_candidates"])
+                    budget_meta = result.metadata.get("budget")
+                    if isinstance(budget_meta, dict):
+                        if "export_mode" in budget_meta:
+                            trace_metrics["fusion_export_mode"] = budget_meta["export_mode"]
+                        if "pixel_ratio" in budget_meta:
+                            trace_metrics["fusion_pixel_ratio"] = budget_meta["pixel_ratio"]
+
                 trace_logger.log(
                     TraceRecord(
                         run_id=run_id,
@@ -260,7 +292,7 @@ class ReplayRunner:
                         output_hash=out_hash,
                         decision="trigger" if result.triggered else f"skip:{result.reason}",
                         latency_ms=round(frame_latency_ms, 4),
-                        resource_metrics={"width": frame.width, "height": frame.height},
+                        resource_metrics=trace_metrics,
                         code_version=__version__,
                         config_hash=config_hash,
                         schema_version=SCHEMA_VERSION,
@@ -305,57 +337,105 @@ class ReplayRunner:
                         "attention_regions": [b.model_dump() for b in focus_rois],
                         "is_global_shift": result.is_global_shift,
                     }
+                    if result.metadata:
+                        extra_ctx["trigger_metadata"] = result.metadata
+                    if result.protected_regions:
+                        extra_ctx["protected_regions"] = [b.model_dump() for b in result.protected_regions]
+
+                    export_plan = (
+                        result.metadata.get("export_plan")
+                        if isinstance(result.metadata, dict)
+                        else None
+                    )
 
                     # Compute exact foveated pixel ratio using boolean union mask (prevents ROI overlap double-counting)
                     full_px = frame.width * frame.height
-                    thumb_w = min(frame.width, self.foveated_global_width)
+                    effective_global_width = (
+                        int(export_plan["global_width"])
+                        if isinstance(export_plan, dict) and "global_width" in export_plan
+                        else self.foveated_global_width
+                    )
+                    thumb_w = min(frame.width, effective_global_width)
                     thumb_h = max(1, int(round(frame.height * (thumb_w / float(frame.width)))))
                     thumb_px = thumb_w * thumb_h
 
                     export_rois: list[NormalizedBox] = []
+                    export_mapping: list[dict[str, Any]] = []
                     union_roi_px = 0
                     raw_roi_px_sum = 0
                     union_ratio = 1.0
                     export_crops: list[np.ndarray] = []
 
-                    if focus_rois and not result.is_global_shift:
-                        export_rois = _prepare_export_rois(
-                            focus_rois,
-                            pad_ratio=self.foveated_roi_pad_ratio,
-                            merge_gap_ratio=self.foveated_roi_merge_gap_ratio,
-                        )
-                        union_mask = np.zeros((frame.height, frame.width), dtype=bool)
-                        for box in export_rois:
-                            x1 = max(0, min(frame.width - 1, int(round(box.x1 * frame.width))))
-                            y1 = max(0, min(frame.height - 1, int(round(box.y1 * frame.height))))
-                            x2 = max(x1 + 1, min(frame.width, int(round(box.x2 * frame.width))))
-                            y2 = max(y1 + 1, min(frame.height, int(round(box.y2 * frame.height))))
-                            union_mask[y1:y2, x1:x2] = True
-                            crop_arr = crop_normalized_box(masked_image, box)
-                            raw_roi_px_sum += int(crop_arr.shape[0] * crop_arr.shape[1])
-                            export_crops.append(crop_arr)
-                        union_roi_px = int(union_mask.sum())
-                        union_ratio = union_roi_px / float(full_px)
-
-                    if result.is_global_shift:
-                        use_full_frame = True
-                        export_mode = "global_shift_full"
-                    elif not export_rois:
-                        use_full_frame = True
-                        export_mode = "full_frame_default"
-                    elif (
-                        union_ratio >= self.foveated_full_frame_fallback_ratio
-                        or (thumb_px + union_roi_px) >= full_px
-                    ):
-                        use_full_frame = True
-                        export_mode = "full_frame_fallback"
+                    if isinstance(export_plan, dict):
+                        plan_mode = str(export_plan.get("export_mode", "foveated_thumb_plus_rois"))
+                        if plan_mode in ("global_shift_full", "full_frame_fallback", "full_frame_default"):
+                            use_full_frame = True
+                            export_mode = plan_mode
+                        else:
+                            export_rois = [
+                                NormalizedBox.model_validate(b)
+                                for b in export_plan.get("export_boxes", [])
+                            ]
+                            export_mapping = [dict(m) for m in export_plan.get("export_roi_mapping", [])]
+                            if export_rois:
+                                union_mask = np.zeros((frame.height, frame.width), dtype=bool)
+                                for box in export_rois:
+                                    x1 = max(0, min(frame.width - 1, int(round(box.x1 * frame.width))))
+                                    y1 = max(0, min(frame.height - 1, int(round(box.y1 * frame.height))))
+                                    x2 = max(x1 + 1, min(frame.width, int(round(box.x2 * frame.width))))
+                                    y2 = max(y1 + 1, min(frame.height, int(round(box.y2 * frame.height))))
+                                    union_mask[y1:y2, x1:x2] = True
+                                    crop_arr = crop_normalized_box(masked_image, box)
+                                    raw_roi_px_sum += int(crop_arr.shape[0] * crop_arr.shape[1])
+                                    export_crops.append(crop_arr)
+                                union_roi_px = int(union_mask.sum())
+                                union_ratio = union_roi_px / float(full_px)
+                                use_full_frame = False
+                                export_mode = "foveated_thumb_plus_rois"
+                            else:
+                                use_full_frame = True
+                                export_mode = "full_frame_default"
                     else:
-                        use_full_frame = False
-                        export_mode = "foveated_thumb_plus_rois"
+                        if focus_rois and not result.is_global_shift:
+                            export_rois = _prepare_export_rois(
+                                focus_rois,
+                                pad_ratio=self.foveated_roi_pad_ratio,
+                                merge_gap_ratio=self.foveated_roi_merge_gap_ratio,
+                            )
+                            union_mask = np.zeros((frame.height, frame.width), dtype=bool)
+                            for box in export_rois:
+                                x1 = max(0, min(frame.width - 1, int(round(box.x1 * frame.width))))
+                                y1 = max(0, min(frame.height - 1, int(round(box.y1 * frame.height))))
+                                x2 = max(x1 + 1, min(frame.width, int(round(box.x2 * frame.width))))
+                                y2 = max(y1 + 1, min(frame.height, int(round(box.y2 * frame.height))))
+                                union_mask[y1:y2, x1:x2] = True
+                                crop_arr = crop_normalized_box(masked_image, box)
+                                raw_roi_px_sum += int(crop_arr.shape[0] * crop_arr.shape[1])
+                                export_crops.append(crop_arr)
+                            union_roi_px = int(union_mask.sum())
+                            union_ratio = union_roi_px / float(full_px)
+
+                        if result.is_global_shift:
+                            use_full_frame = True
+                            export_mode = "global_shift_full"
+                        elif not export_rois:
+                            use_full_frame = True
+                            export_mode = "full_frame_default"
+                        elif (
+                            union_ratio >= self.foveated_full_frame_fallback_ratio
+                            or (thumb_px + union_roi_px) >= full_px
+                        ):
+                            use_full_frame = True
+                            export_mode = "full_frame_fallback"
+                        else:
+                            use_full_frame = False
+                            export_mode = "foveated_thumb_plus_rois"
 
                     extra_ctx["export_mode"] = export_mode
                     if use_full_frame:
                         extra_ctx["export_rois"] = []
+                        if isinstance(export_plan, dict):
+                            extra_ctx["export_roi_mapping"] = []
                         extra_ctx["roi_union_pixel_ratio"] = round(union_ratio, 4) if export_rois else 1.0
                         extra_ctx["foveated_pixel_ratio"] = 1.0
                         if self.save_foveated_crops and out_dir is not None:
@@ -369,25 +449,47 @@ class ReplayRunner:
                         extra_ctx["roi_union_pixel_ratio"] = round(union_ratio, 4)
                         extra_ctx["roi_raw_sum_pixel_ratio"] = round(raw_roi_px_sum / float(full_px), 4)
                         extra_ctx["foveated_pixel_ratio"] = round((thumb_px + union_roi_px) / float(full_px), 4)
+                        if isinstance(export_plan, dict):
+                            extra_ctx["unique_pixel_coverage_ratio"] = round((thumb_px + union_roi_px) / float(full_px), 4)
+                            extra_ctx["exported_payload_pixel_ratio"] = round((thumb_px + raw_roi_px_sum) / float(full_px), 4)
                         if self.save_foveated_crops and out_dir is not None:
                             fov_dir = Path(out_dir) / "foveated"
                             fov_dir.mkdir(parents=True, exist_ok=True)
                             for r_idx, crop_arr in enumerate(export_crops):
                                 roi_name = f"ev{ev_seq:04d}_f{frame.source_frame_index:04d}_roi{r_idx}.png"
                                 Image.fromarray(crop_arr, mode="RGB").save(fov_dir / roi_name, format="PNG")
-                                roi_refs.append(f"foveated/{roi_name}")
+                                roi_ref = f"foveated/{roi_name}"
+                                roi_refs.append(roi_ref)
+                                if r_idx < len(export_mapping):
+                                    export_mapping[r_idx]["roi_ref"] = roi_ref
                             glob_name = f"ev{ev_seq:04d}_f{frame.source_frame_index:04d}_global_{thumb_w}w.png"
                             Image.fromarray(masked_image, mode="RGB").resize(
                                 (thumb_w, thumb_h), Image.Resampling.BILINEAR
                             ).save(fov_dir / glob_name, format="PNG")
                             global_ref = f"foveated/{glob_name}"
+                        if export_mapping:
+                            extra_ctx["export_roi_mapping"] = export_mapping
 
+                    packet_unknowns_list: list[str] = []
+                    if isinstance(result.metadata, dict):
+                        if result.metadata.get("profile_status") == "degraded_unverified_ego_motion":
+                            packet_unknowns_list.append("ego_motion_gate_unverified_static_coordinates_degraded")
+                        for flag in result.metadata.get("observation_integrity_flags", []):
+                            if flag in (
+                                "low_light_unobservable",
+                                "low_light_partial_unobservable",
+                                "target_roi_in_dark_zone",
+                                "optical_glare_or_blur_degraded",
+                            ):
+                                packet_unknowns_list.append(str(flag))
+                    packet_unknowns = packet_unknowns_list or None
                     packet = packet_builder.build(
                         event=event,
                         frame=frame,
                         global_context_ref=global_ref,
                         roi_refs=roi_refs,
                         extra_context=extra_ctx,
+                        unknowns=packet_unknowns,
                     )
                     packets.append(packet)
 
