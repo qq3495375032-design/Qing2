@@ -34,6 +34,7 @@ class BudgetResult:
     suppressed: tuple[Candidate, ...]
     full_frame_fallback: bool
     pixel_ratio: float
+    protected_area_ratio: float
     audit: tuple[dict[str, Any], ...]
 
 def _union_pixels(boxes, width, height):
@@ -95,7 +96,7 @@ class ROIBudgetGuard:
         suppressed=tuple(c for c in candidates if c not in selected)
         for c in suppressed:
             if not any(a.get("source_key")==c.source_key for a in audit): audit.append({"source_key":c.source_key,"decision":"suppressed_not_selected"})
-        return BudgetResult(tuple(selected),suppressed,fallback,round(ratio,6),tuple(audit))
+        return BudgetResult(tuple(selected),suppressed,fallback,round(ratio,6),round(p_area,6),tuple(audit))
 
 class FusionTrigger:
     """Runs existing trigger policies in parallel and applies bounded ROI arbitration."""
@@ -137,7 +138,7 @@ class FusionTrigger:
         decision=self.guard.select(candidates,loaded.frame.width,loaded.frame.height)
         meta={"scene_profile":self.profile.value,"enabled_branches":self.enabled,
               "ego_motion_status":"reserved_unverified" if self.profile is SceneProfile.HANDHELD_MOVING else "not_applicable",
-              "budget":{"normal_budget_ratio":self.guard.budget_ratio,"pixel_ratio":decision.pixel_ratio,
+              "budget":{"normal_budget_ratio":self.guard.budget_ratio,"pixel_ratio":decision.pixel_ratio,"protected_area_ratio":decision.protected_area_ratio,
                         "full_frame_fallback":decision.full_frame_fallback},
               "budget_audit":list(decision.audit),
               "suppressed_candidates":[{"branch":c.branch,"source_key":c.source_key} for c in decision.suppressed],
