@@ -304,6 +304,7 @@ class ReplayRunner:
                     extra_ctx: dict[str, Any] = {
                         "attention_regions": [b.model_dump() for b in focus_rois],
                         "is_global_shift": result.is_global_shift,
+                        "trigger_metadata": result.metadata,
                     }
 
                     # Compute exact foveated pixel ratio using boolean union mask (prevents ROI overlap double-counting)
