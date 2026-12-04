@@ -8,20 +8,20 @@ Every change to this repository MUST append an entry here with:
 
 ---
 
-## [feat/pluggable-fusion-v1] — 2026-12-04 (feature branch; verification pending)
+## [feat/pluggable-fusion-v1] — 2026-12-04 (feature branch; strict hold-out validation pending)
 
-- **Motivation / Source**: Project owner approved a bounded fusion integration: explicit SceneProfile + Hybrid + MotionTrajectory + ProtectedMicroROI + ROI budget guard, preserving the frozen v0.2 baseline.
+- **Motivation / Source**: Project owner approved a bounded fusion integration on a feature branch (keeping `main` frozen) and requested dual-model (Gemini × GPT) P0/P1 hardening before any merge consideration.
 - **Added**:
-  - `src/ava_core/perception/fusion.py`: explicit three-profile configuration, candidate fusion, protected ROI area cap, ordinary ROI arbitration, cooldown, peripheral slot, normal pixel budget and full-frame fallback audit.
-  - `src/ava_core/perception/motion.py`: lightweight directional-motion event branch (not a semantic multi-object tracker).
-  - `src/ava_core/perception/protected_roi.py`: user/template-configured micro-ROI sentinel and rectangle-union area helper.
-  - `tests/unit/test_fusion.py`: initial profile, protected area, fusion metadata and stationary-motion tests.
+  - `src/ava_core/perception/fusion.py`: explicit three-profile configuration (`ui_stateful`, `fixed_camera_outdoor`, `handheld_moving` with degraded status & safe static-ROI default), cross-branch IoU clustering with multi-source attribution, calibrated priority scoring, spatial cooldown, deterministic `max_rois=1` streak yielding, peripheral ranking, single authoritative export-plan budgeting (`global_shift_full`, `full_frame_fallback`, protected/ordinary separated `export_roi_mapping`), and full branch/budget audit.
+  - `src/ava_core/perception/motion.py`: lightweight 8-connected BFS connected-component directional-motion branch with deterministic nearest-centroid short tracks (explicitly scoped as a local motion-event trigger, not a semantic multi-object tracker).
+  - `src/ava_core/perception/protected_roi.py`: user/template-configured micro-ROI sentinel with duplicate `region_id` rejection, exact union-area cap check, normalized `[0, 1]` `change_score`, and raw delta audit metadata.
+  - `tests/unit/test_fusion.py`: deterministic unit and `ReplayRunner(FusionTrigger)` end-to-end tests covering P0/P1 boundaries, BFS clutter separation, `config_hash`, and zero-diff baseline invariance across all 5 frozen policies.
 - **Changed**:
-  - `src/ava_core/perception/triggers.py`: extended TriggerResult with optional metadata and protected_regions, preserving existing call sites.
+  - `src/ava_core/perception/triggers.py`: extended `TriggerResult` with optional `metadata` and `protected_regions`, preserving all five frozen baseline triggers unchanged.
   - `src/ava_core/perception/__init__.py`: exported fusion components and branches.
-  - `src/ava_core/replay/runner.py`: copied trigger metadata into EvidencePacket task_context for audit.
+  - `src/ava_core/replay/runner.py`: consumes authoritative `export_plan` when provided by `FusionTrigger`, preserves `export_roi_mapping` & `protected_regions`, records lightweight trace summaries when `result.metadata` is non-empty, and keeps all 5 frozen baselines byte-identical when `result.metadata` is empty.
 - **Removed**: None.
-- **Verification**: Not yet run in a Python runtime. GitHub Actions / pytest verification is pending; do not treat this branch as accepted or merge-ready.
+- **Verification**: Local + CI headless regression (`pytest -v` and `ava compare` on `game_screen_demo` / `real_video_demo`). Strict real-world hold-out datasets have NOT yet been evaluated; do not treat CI pass as real-world generalization acceptance.
 - **Rollback Anchor**: `d668528b6afa0a51efa6418acb7f753c2d76f58a` / tag `v0.2.0-p2-export-fix`.
  
 ---
