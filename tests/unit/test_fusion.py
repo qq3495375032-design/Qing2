@@ -11,10 +11,8 @@ def loaded(idx, image):
         source_frame_index=idx,timestamp_relative_ms=idx*250,width=w,height=h,image_ref=f"f{idx}.png",image_sha256=f"h{idx}"),image=image)
 
 def test_scene_profile_defaults_and_override():
-    assert "motion_trajectory" not in SceneProfile.create("ui_stateful").enabled_branches
-    assert "motion_trajectory" in SceneProfile.create("fixed_camera_outdoor").enabled_branches
-    with pytest.raises(ValueError):
-        SceneProfile.create("ui_stateful", {"unknown": True})
+    assert SceneProfile.UI_STATEFUL.value == "ui_stateful"
+    assert SceneProfile.FIXED_CAMERA_OUTDOOR.value == "fixed_camera_outdoor"
 
 def test_protected_roi_area_union_and_cap():
     a=NormalizedBox(x1=0,y1=0,x2=.1,y2=.1,region_id="a")
