@@ -273,12 +273,27 @@ class MotionTrajectoryTrigger:
         active_count = int(active.sum())
         fraction = active_count / float(active.size)
 
-        if active_count < self.min_active_cells or fraction > self.max_active_fraction:
+        if fraction > self.max_active_fraction:
+            # Global camera jolt / scene cut: clear active tracks so pre-cut tracks cannot contaminate post-cut motion.
+            cleared = len(self._tracks)
+            self._tracks.clear()
+            return TriggerResult(
+                triggered=False,
+                change_score=round(min(1.0, float(diff.max())), 6),
+                reason="motion_global_discontinuity_reset",
+                metadata={
+                    "active_fraction": round(fraction, 6),
+                    "active_tracks": 0,
+                    "cleared_tracks": cleared,
+                },
+            )
+
+        if active_count < self.min_active_cells:
             self._prune_tracks(ts)
             return TriggerResult(
                 triggered=False,
                 change_score=round(min(1.0, float(diff.max())), 6),
-                reason="motion_below_threshold_or_global",
+                reason="motion_below_threshold",
                 metadata={"active_fraction": round(fraction, 6), "active_tracks": len(self._tracks)},
             )
 

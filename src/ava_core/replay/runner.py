@@ -442,6 +442,9 @@ class ReplayRunner:
                         extra_ctx["roi_union_pixel_ratio"] = round(union_ratio, 4)
                         extra_ctx["roi_raw_sum_pixel_ratio"] = round(raw_roi_px_sum / float(full_px), 4)
                         extra_ctx["foveated_pixel_ratio"] = round((thumb_px + union_roi_px) / float(full_px), 4)
+                        if isinstance(export_plan, dict):
+                            extra_ctx["unique_pixel_coverage_ratio"] = round((thumb_px + union_roi_px) / float(full_px), 4)
+                            extra_ctx["exported_payload_pixel_ratio"] = round((thumb_px + raw_roi_px_sum) / float(full_px), 4)
                         if self.save_foveated_crops and out_dir is not None:
                             fov_dir = Path(out_dir) / "foveated"
                             fov_dir.mkdir(parents=True, exist_ok=True)

@@ -39,6 +39,7 @@ DEFAULT_BRANCHES: dict[SceneProfile, dict[str, bool]] = {
     },
 }
 
+# Initial heuristic weights for cross-branch priority ranking; NOT yet statistically calibrated on hold-out data.
 DEFAULT_PRIORITY_WEIGHTS: dict[str, float] = {
     "hybrid_attention_v1": 2.5,
     "motion_trajectory": 1.5,
@@ -76,6 +77,8 @@ class BudgetResult:
     export_roi_mapping: tuple[dict[str, Any], ...] = ()
     global_shift_full: bool = False
     global_width: int = 320
+    unique_pixel_coverage_ratio: float = 0.0
+    exported_payload_pixel_ratio: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,18 @@ def _union_pixels(boxes: list[NormalizedBox], width: int, height: int) -> int:
         y2 = max(y1 + 1, min(height, int(round(b.y2 * height))))
         mask[y1:y2, x1:x2] = True
     return int(mask.sum())
+
+
+def _payload_pixels(boxes: list[NormalizedBox], width: int, height: int) -> int:
+    """Sum of individual cropped ROI pixel areas (counts overlap across separately exported crops)."""
+    total = 0
+    for b in boxes:
+        x1 = max(0, min(width - 1, int(round(b.x1 * width))))
+        x2 = max(x1 + 1, min(width, int(round(b.x2 * width))))
+        y1 = max(0, min(height - 1, int(round(b.y1 * height))))
+        y2 = max(y1 + 1, min(height, int(round(b.y2 * height))))
+        total += (x2 - x1) * (y2 - y1)
+    return int(total)
 
 
 def _spatial_identity_key(c: Candidate) -> tuple[str, str, str]:
@@ -595,12 +610,15 @@ class ROIBudgetGuard:
                 global_width=self.global_width,
             )
 
-        # Single authoritative budget calculation on final padded+merged export boxes
+        # Single authoritative budget calculation on final padded+merged export boxes.
+        # Tracks BOTH unique spatial coverage (thumb + union) AND actual exported payload (thumb + crop sum),
+        # and enforces the normal budget cap against actual exported payload pixels so VLM input cost is bounded.
         export_boxes, export_mapping = self._build_export_plan(selected_protected, selected_ordinary)
-        total_px = global_px + _union_pixels(export_boxes, width, height)
+        unique_total_px = global_px + _union_pixels(export_boxes, width, height)
+        payload_total_px = global_px + _payload_pixels(export_boxes, width, height)
 
         trimmed_for_budget: list[Candidate] = []
-        while total_px > budget_px and len(selected_ordinary) > 0:
+        while payload_total_px > budget_px and len(selected_ordinary) > 0:
             # P0: Never silently drop the last surviving candidate into empty suppression;
             # instead break and trigger explicit full_frame_fallback.
             if len(selected_ordinary) == 1 and not selected_protected:
@@ -618,9 +636,10 @@ class ROIBudgetGuard:
                 }
             )
             export_boxes, export_mapping = self._build_export_plan(selected_protected, selected_ordinary)
-            total_px = global_px + _union_pixels(export_boxes, width, height)
+            unique_total_px = global_px + _union_pixels(export_boxes, width, height)
+            payload_total_px = global_px + _payload_pixels(export_boxes, width, height)
 
-        fallback = total_px > budget_px or total_px >= full_px
+        fallback = payload_total_px > budget_px or payload_total_px >= full_px
         selected_final = selected_protected + selected_ordinary
 
         if fallback:
@@ -628,7 +647,8 @@ class ROIBudgetGuard:
                 {
                     "decision": "full_frame_fallback",
                     "reason": "normal_budget_exceeded",
-                    "attempted_pixel_ratio": round(total_px / float(full_px), 6),
+                    "attempted_unique_pixel_coverage_ratio": round(unique_total_px / float(full_px), 6),
+                    "attempted_exported_payload_pixel_ratio": round(payload_total_px / float(full_px), 6),
                     "normal_budget_ratio": self.budget_ratio,
                 }
             )
@@ -652,9 +672,13 @@ class ROIBudgetGuard:
                 export_roi_mapping=(),
                 global_shift_full=False,
                 global_width=self.global_width,
+                unique_pixel_coverage_ratio=1.0,
+                exported_payload_pixel_ratio=1.0,
             )
 
-        ratio = total_px / float(full_px)
+        unique_ratio = unique_total_px / float(full_px)
+        payload_ratio = payload_total_px / float(full_px)
+        ratio = unique_ratio
         for c in selected_final:
             if not c.protected:
                 self._served_records.append(
@@ -701,6 +725,8 @@ class ROIBudgetGuard:
             export_roi_mapping=tuple(export_mapping),
             global_shift_full=False,
             global_width=self.global_width,
+            unique_pixel_coverage_ratio=round(unique_ratio, 6),
+            exported_payload_pixel_ratio=round(payload_ratio, 6),
         )
 
 
@@ -932,13 +958,15 @@ class FusionTrigger:
         meta = self._base_metadata(branch_results)
         meta["budget"] = {
             "normal_budget_ratio": self.guard.budget_ratio,
-            "export_pixel_ratio": decision.pixel_ratio,
+            "unique_pixel_coverage_ratio": decision.unique_pixel_coverage_ratio or decision.pixel_ratio,
+            "exported_payload_pixel_ratio": decision.exported_payload_pixel_ratio or decision.pixel_ratio,
             "pixel_ratio": decision.pixel_ratio,
             "protected_area_ratio": decision.protected_area_ratio,
             "full_frame_fallback": decision.full_frame_fallback,
             "global_shift_full": decision.global_shift_full,
             "export_mode": decision.export_mode,
             "global_width": decision.global_width,
+            "budget_enforced_metric": "exported_payload_pixel_ratio",
         }
         meta["budget_audit"] = list(decision.audit)
         meta["suppressed_candidates"] = [

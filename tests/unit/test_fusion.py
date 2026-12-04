@@ -543,3 +543,116 @@ def test_p1_trace_records_non_triggered_fusion_branch_and_degraded_summary() -> 
     assert rm["fusion_observation_integrity"] == "degraded_no_ego_motion_gate"
     assert "hybrid_attention_v1" in rm["fusion_branches_skipped"]
 
+
+# Golden canonical SHA-256 hashes recorded directly from frozen main (d668528 / v0.2.0-p2-export-fix)
+_MAIN_D668528_BASELINE_HASHES: dict[tuple[str, str], str] = {
+    ("game_screen_demo", "fixed"): "7b9c0c0618f26d14e0c466bfa2aef6aeb89c241bcc260f173ab6965d518962fe",
+    ("game_screen_demo", "pixel_diff"): "abba0bae27af0ad14d701ae369973842d3b31fb909bb2ea2bf812cbd4bbcf39e",
+    ("game_screen_demo", "noise_tolerant"): "a27bdae941575db274413140a42d06c427a6c47c78a5ef2dacc59c9e1396b63b",
+    ("game_screen_demo", "adaptive_attention"): "50b1d506c7708f955cf83d69ad9cb31ec79c25290a186faf76c68a946d2d7f8d",
+    ("game_screen_demo", "hybrid_attention_v1"): "1a878187644e6d44355da8469ab94818a056d52c1ca9fd7631f28d06b90dadf7",
+    ("real_video_demo", "fixed"): "3c5acda1ba1c81422d88dc687636791906f94cfb69b8e48938f6fe9ecb1562f0",
+    ("real_video_demo", "pixel_diff"): "6154d87678bbe94363878b4ac1899cf6890c0d5214d3d389102108d17bef7a05",
+    ("real_video_demo", "noise_tolerant"): "2add90490890b6867a96d348ecd6cb163031922a1912eb5d7fcadd7e02ed4bb4",
+    ("real_video_demo", "adaptive_attention"): "eb7faeb67426928476296c6261dfc8db8ae48c29865b3640a5c4e62c831f95d6",
+    ("real_video_demo", "hybrid_attention_v1"): "f63e0b30e5cdbfab90141fc3b3cf84f3c7ca55e340e9b7647556f74341e382f2",
+}
+
+
+def test_p1_five_frozen_baselines_canonical_hash_matches_main_d668528() -> None:
+    fixtures_root = Path(__file__).resolve().parents[2] / "fixtures"
+    for (fixture_name, policy_name), expected_hash in _MAIN_D668528_BASELINE_HASHES.items():
+        source = ImageSequenceSource(fixtures_root / fixture_name / "manifest.json")
+        res = ReplayRunner(policy=build_trigger_policy(policy_name), clock=FakeClock(0)).run(source)
+        actual_hash = canonical_json_hash(
+            {
+                "config_hash": res.functional.config_hash,
+                "events": [e.model_dump() for e in res.functional.events],
+                "packets": [p.model_dump() for p in res.functional.packets],
+            }
+        )
+        assert actual_hash == expected_hash, f"Baseline drift detected for {fixture_name}/{policy_name}"
+
+
+def test_p1_protected_ordinary_overlap_reports_dual_coverage_and_payload_ratios() -> None:
+    # Overlapping protected ROI and ordinary ROI are exported as separate crops -> payload > unique coverage
+    p_box = NormalizedBox(x1=0.10, y1=0.10, x2=0.30, y2=0.30, region_id="prot_overlap")
+    o_box = NormalizedBox(x1=0.10, y1=0.10, x2=0.40, y2=0.40, region_id="ord_overlap")
+    sentinel = ProtectedMicroROISentinel(
+        [p_box], pixel_delta_threshold=1, min_changed_fraction=0.01, min_mean_delta=0.5
+    )
+    stub = _SequenceStub(
+        "hybrid_attention_v1",
+        [
+            TriggerResult(False, 0.0, reason="init"),
+            TriggerResult(True, 0.25, event_type="hybrid_focus_change", region=o_box, regions=[o_box]),
+        ],
+    )
+    fusion = FusionTrigger(
+        profile=SceneProfile.UI_STATEFUL,
+        branches={"hybrid_attention_v1": stub},
+        protected_branch=sentinel,
+        budget_guard=ROIBudgetGuard(max_rois=2, budget_ratio=0.85, global_width=320, roi_pad_ratio=0.0),
+    )
+    f0 = np.zeros((540, 960, 3), dtype=np.uint8)
+    f1 = f0.copy()
+    f1[54:162, 96:288] = 220
+    run = ReplayRunner(policy=fusion, clock=FakeClock(0)).run(_MemorySource([_loaded(0, f0), _loaded(1, f1)]))
+
+    assert len(run.functional.packets) == 1
+    ctx = run.functional.packets[0].task_context
+    budget = ctx["trigger_metadata"]["budget"]
+    assert budget["exported_payload_pixel_ratio"] > budget["unique_pixel_coverage_ratio"]
+    assert ctx["exported_payload_pixel_ratio"] == pytest.approx(budget["exported_payload_pixel_ratio"], abs=1e-4)
+    assert ctx["unique_pixel_coverage_ratio"] == pytest.approx(budget["unique_pixel_coverage_ratio"], abs=1e-4)
+
+
+def test_p1_motion_global_discontinuity_resets_old_tracks() -> None:
+    branch = MotionTrajectoryTrigger(min_samples=3, diff_threshold=0.08, max_active_fraction=0.35, cooldown_ms=0)
+    # Build a track in frames 0..2
+    for i in range(3):
+        img = np.zeros((120, 200, 3), dtype=np.uint8)
+        x = 20 + i * 16
+        img[50:70, x : x + 20] = 240
+        branch.evaluate(_loaded(i, img))
+    assert len(branch._tracks) >= 1
+    old_ids = {t.track_id for t in branch._tracks}
+
+    # Frame 3: sudden full-frame flash / camera discontinuity (> 35% cells changed)
+    flash = np.full((120, 200, 3), 230, dtype=np.uint8)
+    r_cut = branch.evaluate(_loaded(3, flash))
+    assert not r_cut.triggered
+    assert r_cut.reason == "motion_global_discontinuity_reset"
+    assert len(branch._tracks) == 0
+
+    # Frame 4: back to a new scene with a small local box at the old coordinates -> must spawn a brand-new track_id
+    new_img = flash.copy()
+    new_img[50:70, 52:72] = 0
+    branch.evaluate(_loaded(4, new_img))
+    assert len(branch._tracks) == 1
+    assert branch._tracks[0].track_id not in old_ids
+
+
+def test_p1_fusion_fixture_smoke_on_demo_manifests() -> None:
+    # Smoke/audit check on real repository fixture files (not a labeled hold-out generalization claim).
+    fixtures_root = Path(__file__).resolve().parents[2] / "fixtures"
+    for fixture_name, profile in (
+        ("game_screen_demo", SceneProfile.UI_STATEFUL),
+        ("real_video_demo", SceneProfile.FIXED_CAMERA_OUTDOOR),
+    ):
+        source = ImageSequenceSource(fixtures_root / fixture_name / "manifest.json")
+        fusion = FusionTrigger(
+            profile=profile,
+            branches={
+                "hybrid_attention_v1": HybridAttentionV1Trigger(),
+                "motion_trajectory": MotionTrajectoryTrigger(),
+            },
+        )
+        run = ReplayRunner(policy=fusion, clock=FakeClock(0)).run(source)
+        assert run.functional.total_frames > 0
+        assert run.trace_count == run.functional.total_frames
+        for pkt in run.functional.packets:
+            assert "trigger_metadata" in pkt.task_context
+            assert "budget" in pkt.task_context["trigger_metadata"]
+
+
