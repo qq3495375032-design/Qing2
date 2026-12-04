@@ -11,6 +11,7 @@ import numpy as np
 from ava_core.contracts.models import AttentionDecision, NormalizedBox
 from ava_core.perception.protected_roi import union_area
 from ava_core.perception.triggers import TriggerPolicy, TriggerResult
+from ava_core.perception.visibility import assess_optical_quality
 from ava_core.sources.base import LoadedFrame
 
 
@@ -88,6 +89,7 @@ class _ServedRecord:
     track_id: str | None
     box: NormalizedBox | None
     timestamp_ms: int
+    frame_seq: int = 0
 
 
 def _union_pixels(boxes: list[NormalizedBox], width: int, height: int) -> int:
@@ -235,24 +237,29 @@ class ROIBudgetGuard:
         budget_ratio: float = 0.85,
         protected_area_cap: float = 0.15,
         global_width: int = 320,
-        cooldown_ms: int = 500,
+        cooldown_ms: int = 1000,
+        cooldown_frames: int | None = None,
         breakthrough: float = 0.90,
         yield_after_frames: int = 2,
         cooldown_iou_threshold: float = 0.40,
+        fragment_overlap_iou_threshold: float = 0.35,
         dedup_iou_threshold: float = 0.50,
         roi_pad_ratio: float = 0.025,
         roi_merge_gap_ratio: float = 0.04,
         branch_priority_weights: dict[str, float] | None = None,
     ) -> None:
+        resolved_cooldown_frames = 0 if cooldown_frames is None else int(cooldown_frames)
         if (
             max_rois < 1
             or not 0.0 < budget_ratio <= 1.0
             or not 0.0 <= protected_area_cap <= 1.0
             or global_width < 1
             or cooldown_ms < 0
+            or resolved_cooldown_frames < 0
             or not 0.0 <= breakthrough <= 1.0
             or yield_after_frames < 1
             or not 0.0 <= cooldown_iou_threshold <= 1.0
+            or not 0.0 <= fragment_overlap_iou_threshold <= 1.0
             or not 0.0 <= dedup_iou_threshold <= 1.0
             or roi_pad_ratio < 0.0
         ):
@@ -262,9 +269,11 @@ class ROIBudgetGuard:
         self.protected_area_cap = float(protected_area_cap)
         self.global_width = int(global_width)
         self.cooldown_ms = int(cooldown_ms)
+        self.cooldown_frames = resolved_cooldown_frames
         self.breakthrough = float(breakthrough)
         self.yield_after_frames = int(yield_after_frames)
         self.cooldown_iou_threshold = float(cooldown_iou_threshold)
+        self.fragment_overlap_iou_threshold = float(fragment_overlap_iou_threshold)
         self.dedup_iou_threshold = float(dedup_iou_threshold)
         self.roi_pad_ratio = float(roi_pad_ratio)
         self.roi_merge_gap_ratio = float(roi_merge_gap_ratio)
@@ -280,6 +289,7 @@ class ROIBudgetGuard:
         self._served_spatial_keys: set[tuple[str, str, str]] = set()
         self._leader_key: tuple[str, str, str] | None = None
         self._leader_streak: int = 0
+        self._frame_seq: int = 0
 
     def config_dict(self) -> dict[str, Any]:
         return {
@@ -288,9 +298,11 @@ class ROIBudgetGuard:
             "protected_area_cap": self.protected_area_cap,
             "global_width": self.global_width,
             "cooldown_ms": self.cooldown_ms,
+            "cooldown_frames": self.cooldown_frames,
             "breakthrough": self.breakthrough,
             "yield_after_frames": self.yield_after_frames,
             "cooldown_iou_threshold": self.cooldown_iou_threshold,
+            "fragment_overlap_iou_threshold": self.fragment_overlap_iou_threshold,
             "dedup_iou_threshold": self.dedup_iou_threshold,
             "roi_pad_ratio": self.roi_pad_ratio,
             "roi_merge_gap_ratio": self.roi_merge_gap_ratio,
@@ -320,16 +332,26 @@ class ROIBudgetGuard:
         )
 
     def _in_cooldown(self, c: Candidate) -> bool:
-        if self.cooldown_ms <= 0:
+        if self.cooldown_ms <= 0 and self.cooldown_frames <= 0:
             return False
         for rec in self._served_records:
-            if (c.timestamp_ms - rec.timestamp_ms) >= self.cooldown_ms:
+            elapsed_ms = c.timestamp_ms - rec.timestamp_ms
+            frames_since = self._frame_seq - rec.frame_seq
+            in_window = (
+                (self.cooldown_ms > 0 and elapsed_ms <= self.cooldown_ms)
+                or (self.cooldown_frames > 0 and frames_since < self.cooldown_frames)
+            )
+            if not in_window:
                 continue
             if rec.branch != c.branch or rec.event_type != c.event_type:
                 continue
-            if c.track_id is not None or rec.track_id is not None:
+            if c.track_id is not None and rec.track_id is not None:
                 if c.track_id == rec.track_id:
                     return True
+                # Different track_id only bypasses cooldown when spatially distinct (blocks split fragments)
+                if c.box is not None and rec.box is not None:
+                    if c.box.iou(rec.box) >= self.fragment_overlap_iou_threshold:
+                        return True
                 continue
             if c.box is not None and rec.box is not None:
                 if c.box.iou(rec.box) >= self.cooldown_iou_threshold:
@@ -412,6 +434,7 @@ class ROIBudgetGuard:
         return p_boxes + o_boxes, p_map + o_map
 
     def select(self, candidates: list[Candidate], width: int, height: int) -> BudgetResult:
+        self._frame_seq += 1
         prepared = [self._with_priority(c) for c in candidates]
         protected = [c for c in prepared if c.protected]
         global_shifts = [c for c in prepared if c.global_shift]
@@ -469,12 +492,15 @@ class ROIBudgetGuard:
                 global_width=self.global_width,
             )
 
-        # Prune expired cooldown records relative to current frame timestamp
+        # Prune expired cooldown records relative to current frame timestamp and frame counter
         if prepared:
             now_ts = max(c.timestamp_ms for c in prepared)
-            if self.cooldown_ms > 0:
+            if self.cooldown_ms > 0 or self.cooldown_frames > 0:
                 self._served_records = [
-                    r for r in self._served_records if (now_ts - r.timestamp_ms) < self.cooldown_ms
+                    r
+                    for r in self._served_records
+                    if (self.cooldown_ms > 0 and (now_ts - r.timestamp_ms) <= self.cooldown_ms)
+                    or (self.cooldown_frames > 0 and (self._frame_seq - r.frame_seq) < self.cooldown_frames)
                 ]
 
         thumb_w = min(width, self.global_width)
@@ -655,7 +681,7 @@ class ROIBudgetGuard:
             for c in selected_final:
                 if not c.protected:
                     self._served_records.append(
-                        _ServedRecord(c.branch, c.event_type, c.track_id, c.box, c.timestamp_ms)
+                        _ServedRecord(c.branch, c.event_type, c.track_id, c.box, c.timestamp_ms, self._frame_seq)
                     )
                     self._served_spatial_keys.add(_spatial_identity_key(c))
             selected_keys = {k for c in selected_final for k in c.source_keys}
@@ -682,7 +708,7 @@ class ROIBudgetGuard:
         for c in selected_final:
             if not c.protected:
                 self._served_records.append(
-                    _ServedRecord(c.branch, c.event_type, c.track_id, c.box, c.timestamp_ms)
+                    _ServedRecord(c.branch, c.event_type, c.track_id, c.box, c.timestamp_ms, self._frame_seq)
                 )
                 self._served_spatial_keys.add(_spatial_identity_key(c))
             audit.append(
@@ -824,16 +850,68 @@ class FusionTrigger:
             self.protected_branch.reset()
         self.guard.reset()
 
-    def _base_metadata(self, branch_results: dict[str, Any]) -> dict[str, Any]:
-        degraded = self.profile is SceneProfile.HANDHELD_MOVING
+    def _base_metadata(
+        self,
+        branch_results: dict[str, Any],
+        optical_quality: dict[str, Any],
+    ) -> dict[str, Any]:
+        degraded_ego = self.profile is SceneProfile.HANDHELD_MOVING
+        integrity_flags = list(optical_quality.get("flags", []))
+        if degraded_ego:
+            integrity_flags.insert(0, "degraded_no_ego_motion_gate")
+
+        if degraded_ego:
+            obs_integrity = "degraded_no_ego_motion_gate"
+        elif integrity_flags:
+            obs_integrity = integrity_flags[0]
+        else:
+            obs_integrity = "nominal"
+
+        # Summarize active/triggered/closed episode IDs for TraceRecord observability
+        episodes: list[dict[str, Any]] = []
+        m_res = branch_results.get("motion_trajectory")
+        if isinstance(m_res, dict) and isinstance(m_res.get("metadata"), dict):
+            for t in m_res["metadata"].get("tracks", []):
+                if isinstance(t, dict) and "episode_id" in t:
+                    episodes.append(
+                        {
+                            "branch": "motion_trajectory",
+                            "episode_id": t["episode_id"],
+                            "episode_action": t.get("episode_action", t.get("status")),
+                        }
+                    )
+            for c_ep in m_res["metadata"].get("closed_episodes", []):
+                if isinstance(c_ep, dict) and "episode_id" in c_ep:
+                    episodes.append(
+                        {
+                            "branch": "motion_trajectory",
+                            "episode_id": c_ep["episode_id"],
+                            "episode_action": "close",
+                        }
+                    )
+        p_res = branch_results.get("protected_micro_roi")
+        if isinstance(p_res, dict) and isinstance(p_res.get("metadata"), dict):
+            for chk in p_res["metadata"].get("protected_roi_checks", []):
+                if isinstance(chk, dict) and "episode_id" in chk:
+                    episodes.append(
+                        {
+                            "branch": "protected_micro_roi",
+                            "episode_id": chk["episode_id"],
+                            "episode_action": chk.get("episode_action", chk.get("status")),
+                        }
+                    )
+
         return {
             "scene_profile": self.profile.value,
             "enabled_branches": dict(sorted(self.enabled.items())),
             "branch_status": dict(sorted(self._branch_status.items())),
-            "ego_motion_status": "reserved_unverified" if degraded else "not_applicable",
-            "profile_status": "degraded_unverified_ego_motion" if degraded else "normal",
-            "static_coordinates_reliable": not degraded,
-            "observation_integrity": "degraded_no_ego_motion_gate" if degraded else "nominal",
+            "ego_motion_status": "reserved_unverified" if degraded_ego else "not_applicable",
+            "profile_status": "degraded_unverified_ego_motion" if degraded_ego else "normal",
+            "static_coordinates_reliable": not degraded_ego,
+            "observation_integrity": obs_integrity,
+            "observation_integrity_flags": integrity_flags,
+            "observation_integrity_metrics": optical_quality,
+            "episodes": episodes,
             "branch_results": branch_results,
         }
 
@@ -842,6 +920,12 @@ class FusionTrigger:
         loaded: LoadedFrame,
         attention: AttentionDecision | None = None,
     ) -> TriggerResult:
+        configured_protected = (
+            list(getattr(self.protected_branch, "regions", []))
+            if self.protected_branch is not None and self.enabled.get("protected_micro_roi")
+            else None
+        )
+        optical_quality = assess_optical_quality(loaded.image, target_boxes=configured_protected)
         triggered_results: list[tuple[str, TriggerResult]] = []
         branch_results: dict[str, Any] = {}
 
@@ -938,7 +1022,7 @@ class FusionTrigger:
                 ),
                 default=0.0,
             )
-            meta = self._base_metadata(branch_results)
+            meta = self._base_metadata(branch_results, optical_quality)
             meta["budget"] = {
                 "normal_budget_ratio": self.guard.budget_ratio,
                 "export_pixel_ratio": 0.0,
@@ -955,7 +1039,7 @@ class FusionTrigger:
             )
 
         decision = self.guard.select(candidates, loaded.frame.width, loaded.frame.height)
-        meta = self._base_metadata(branch_results)
+        meta = self._base_metadata(branch_results, optical_quality)
         meta["budget"] = {
             "normal_budget_ratio": self.guard.budget_ratio,
             "unique_pixel_coverage_ratio": decision.unique_pixel_coverage_ratio or decision.pixel_ratio,

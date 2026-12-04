@@ -656,3 +656,303 @@ def test_p1_fusion_fixture_smoke_on_demo_manifests() -> None:
             assert "budget" in pkt.task_context["trigger_metadata"]
 
 
+# ---------------------------------------------------------------------------
+# Night-Diagnostic Hardening Acceptance Tests (Dual-Channel Protected ROI,
+# Event Episode Throttling, Unified Update Gate, Read-Only Visibility Metrics)
+# ---------------------------------------------------------------------------
+
+
+def _draw_glowing_dot(
+    img: np.ndarray,
+    cy: int,
+    cx: int,
+    color: tuple[int, int, int],
+    radius: int = 4,
+) -> None:
+    h, w = img.shape[:2]
+    yy, xx = np.ogrid[:h, :w]
+    d2 = (yy - cy) ** 2 + (xx - cx) ** 2
+    core = d2 <= radius**2
+    halo = (d2 > radius**2) & (d2 <= (radius + 4) ** 2)
+    for ch, val in enumerate(color):
+        img[:, :, ch][halo] = np.clip(img[:, :, ch][halo].astype(np.int16) + int(val * 0.45), 0, 255).astype(np.uint8)
+        img[:, :, ch][core] = val
+
+
+def test_accept_1_protected_roi_micro_jitter_and_noise_zero_false_triggers() -> None:
+    rng = np.random.default_rng(42)
+    roi = NormalizedBox(x1=0.40, y1=0.30, x2=0.55, y2=0.50, region_id="night_led")
+    sentinel = ProtectedMicroROISentinel([roi], max_shift_px=2, confirm_frames=2)
+
+    triggers = 0
+    for idx in range(10):
+        img = np.full((200, 300, 3), 12, dtype=np.uint8)
+        # Subtle textured night buildings in outer ring + glowing green dot inside ROI
+        img[20:140, 80:220] = 28
+        dx = 0 if idx == 0 else int(rng.integers(-2, 3))
+        dy = 0 if idx == 0 else int(rng.integers(-2, 3))
+        _draw_glowing_dot(img, 80 + dy, 142 + dx, (40, 245, 130), radius=4)
+        noise = rng.normal(0.0, 4.0, size=img.shape)
+        noisy = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+        res = sentinel.evaluate(_loaded(idx, noisy, step_ms=500))
+        if res.triggered:
+            triggers += 1
+
+    assert triggers == 0
+
+
+def test_accept_2_protected_roi_real_transitions_oscillation_and_same_color_spatial_move() -> None:
+    roi = NormalizedBox(x1=0.40, y1=0.30, x2=0.55, y2=0.50, region_id="signal")
+    sentinel = ProtectedMicroROISentinel([roi], max_shift_px=2, confirm_frames=2, oscillation_window_ms=4000)
+
+    # Phase A: Green -> Yellow -> Red under +-2px micro-jitter
+    sequence = [
+        (0, (30, 245, 120), 0, 0),
+        (1, (30, 245, 120), 1, -1),
+        (2, (30, 245, 120), -1, 1),
+        (3, (250, 195, 20), 1, 0),   # Yellow starts (t=1500ms)
+        (4, (250, 195, 20), -1, 0),  # Yellow continues (t=2000ms)
+        (5, (250, 195, 20), 0, 1),
+        (6, (250, 35, 35), 1, 1),    # Red starts (t=3000ms)
+        (7, (250, 35, 35), -1, -1),  # Red continues (t=3500ms)
+        (8, (250, 35, 35), 0, 0),
+    ]
+    hit_frames: list[tuple[int, int]] = []
+    for idx, color, dx, dy in sequence:
+        img = np.full((200, 300, 3), 15, dtype=np.uint8)
+        _draw_glowing_dot(img, 80 + dy, 142 + dx, color, radius=5)
+        res = sentinel.evaluate(_loaded(idx, img, step_ms=500))
+        if res.triggered:
+            chk = res.metadata["protected_roi_checks"][0]
+            hit_frames.append((idx, chk["candidate_start_timestamp"]))
+
+    # Exactly 1 trigger for Yellow (backtracked to 1500ms) and 1 for Red (backtracked to 3000ms)
+    assert len(hit_frames) == 2
+    assert hit_frames[0][0] in (3, 4)
+    assert hit_frames[0][1] == 1500
+    assert hit_frames[1][0] in (6, 7)
+    assert hit_frames[1][1] == 3000
+
+    # Phase B: Blinking ON <-> OFF within oscillation window must not flood packets
+    sentinel.reset()
+    blink_hits = 0
+    for idx in range(8):
+        img = np.full((200, 300, 3), 15, dtype=np.uint8)
+        if idx % 2 == 0:
+            _draw_glowing_dot(img, 80, 142, (30, 245, 120), radius=6)
+        res = sentinel.evaluate(_loaded(idx, img, step_ms=500))
+        if res.triggered:
+            blink_hits += 1
+    assert blink_hits <= 2  # At most initial state flip, NOT 7/7 frame flood
+
+    # Phase C: Same-color spatial move (> 3px) inside ROI must still be detected by Channel B (2x2+4x4)
+    spatial_sentinel = ProtectedMicroROISentinel(
+        [NormalizedBox(x1=0.20, y1=0.20, x2=0.50, y2=0.50, region_id="switch")],
+        max_shift_px=2,
+        confirm_frames=2,
+    )
+    img0 = np.full((200, 300, 3), 20, dtype=np.uint8)
+    img0[48:68, 68:88] = 230  # white block at top-left quadrant of ROI
+    spatial_sentinel.evaluate(_loaded(0, img0, step_ms=500))
+
+    img1 = np.full((200, 300, 3), 20, dtype=np.uint8)
+    img1[76:96, 122:142] = 230  # exact same white block moved to bottom-right quadrant of ROI
+    r1 = spatial_sentinel.evaluate(_loaded(1, img1, step_ms=500))
+    r2 = spatial_sentinel.evaluate(_loaded(2, img1, step_ms=500))
+    assert r1.triggered or r2.triggered
+
+
+def test_accept_3_protected_roi_slow_ramp_not_absorbed_by_reference() -> None:
+    roi = NormalizedBox(x1=0.20, y1=0.20, x2=0.40, y2=0.40, region_id="gauge")
+    sentinel = ProtectedMicroROISentinel([roi], confirm_frames=2)
+
+    triggered = False
+    for idx in range(10):
+        # Gradual +10 RGB ramp per frame: must NOT be silently absorbed by reference updates
+        val = min(255, 30 + idx * 10)
+        img = np.full((120, 160, 3), val, dtype=np.uint8)
+        res = sentinel.evaluate(_loaded(idx, img, step_ms=500))
+        if res.triggered:
+            triggered = True
+            break
+    assert triggered
+
+
+def test_accept_4_motion_2fps_episode_throttling_and_trace_audit() -> None:
+    from ava_core.trace.logger import TraceLogger
+
+    frames = []
+    for idx in range(10):
+        img = np.zeros((240, 320, 3), dtype=np.uint8)
+        x = 10 + idx * 24
+        img[100:132, x : x + 28] = 240
+        frames.append(_loaded(idx, img, step_ms=500))  # 2 FPS (500ms interval)
+
+    fusion = FusionTrigger(
+        profile=SceneProfile.FIXED_CAMERA_OUTDOOR,
+        branches={
+            "hybrid_attention_v1": _SequenceStub("hybrid_attention_v1", []),
+            "motion_trajectory": MotionTrajectoryTrigger(min_samples=3, pad_cells=1),
+        },
+        budget_guard=ROIBudgetGuard(max_rois=3, global_width=160),
+    )
+    logger = TraceLogger()
+    run = ReplayRunner(policy=fusion, clock=FakeClock(0)).run(_MemorySource(frames), trace_logger=logger)
+
+    assert 1 <= len(run.functional.packets) <= 2
+    assert any(
+        any(ep.get("episode_action") == "suppressed_active_episode" for ep in r.resource_metrics.get("fusion_episodes", []))
+        for r in logger.records
+    )
+
+
+def test_accept_5_independent_new_track_bypasses_while_overlapping_fragment_throttled() -> None:
+    # Part A: Two spatially independent tracks -> track 2 emits even while track 1 is active/throttled
+    frames = []
+    for idx in range(9):
+        img = np.zeros((240, 320, 3), dtype=np.uint8)
+        # Track 1 moves across top-left starting frame 0
+        x1 = 10 + idx * 18
+        img[20:46, x1 : x1 + 24] = 235
+        # Track 2 enters bottom-right starting frame 4
+        if idx >= 4:
+            x2 = 10 + (idx - 4) * 20
+            img[185:211, x2 : x2 + 24] = 235
+        frames.append(_loaded(idx, img, step_ms=500))
+
+    fusion = FusionTrigger(
+        profile=SceneProfile.FIXED_CAMERA_OUTDOOR,
+        branches={
+            "hybrid_attention_v1": _SequenceStub("hybrid_attention_v1", []),
+            "motion_trajectory": MotionTrajectoryTrigger(min_samples=3, pad_cells=1),
+        },
+        budget_guard=ROIBudgetGuard(max_rois=3, global_width=160),
+    )
+    run = ReplayRunner(policy=fusion, clock=FakeClock(0)).run(_MemorySource(frames))
+    emitted_ep_ids = set()
+    for pkt in run.functional.packets:
+        for ep in pkt.task_context["trigger_metadata"].get("episodes", []):
+            if ep.get("episode_action") == "start":
+                emitted_ep_ids.add(ep["episode_id"])
+    assert len(emitted_ep_ids) >= 2
+
+    # Part B: Overlapping fragment with different track_id within cooldown window is suppressed by guard
+    guard = ROIBudgetGuard(max_rois=3, cooldown_ms=1000, cooldown_frames=2, global_width=160)
+    b1 = NormalizedBox(x1=0.20, y1=0.20, x2=0.40, y2=0.40, region_id="motion_0")
+    b_frag = NormalizedBox(x1=0.22, y1=0.22, x2=0.42, y2=0.42, region_id="motion_1")  # IoU > 0.35
+    b_other = NormalizedBox(x1=0.70, y1=0.70, x2=0.88, y2=0.88, region_id="motion_2")  # IoU = 0.0
+
+    r0 = guard.select([Candidate("motion_trajectory", "motion_trajectory_event", b1, 0.30, 0, "motion_0", track_id="0")], 640, 360)
+    assert len(r0.selected) == 1
+    r1 = guard.select(
+        [
+            Candidate("motion_trajectory", "motion_trajectory_event", b_frag, 0.30, 500, "motion_1", track_id="1"),
+            Candidate("motion_trajectory", "motion_trajectory_event", b_other, 0.30, 500, "motion_2", track_id="2"),
+        ],
+        640,
+        360,
+    )
+    assert [c.source_key for c in r1.selected] == ["motion_2"]
+    assert any(a["source_key"] == "motion_1" and a["decision"] == "suppressed_cooldown" for a in r1.audit)
+
+
+def test_accept_6_episode_close_reopen_and_cross_fps_determinism() -> None:
+    for step_ms in (500, 200):  # 2 FPS and 5 FPS
+        branch = MotionTrajectoryTrigger(min_samples=3, max_gap_ms=1500, close_missing_frames=2, pad_cells=1)
+        blank = np.zeros((180, 240, 3), dtype=np.uint8)
+        branch.evaluate(_loaded(0, blank, step_ms=step_ms))
+        starts: list[str] = []
+        # First car passes for 4 frames across static background
+        for i in range(4):
+            img = np.zeros((180, 240, 3), dtype=np.uint8)
+            img[80:104, 15 + i * 20 : 39 + i * 20] = 240
+            r = branch.evaluate(_loaded(1 + i, img, step_ms=step_ms))
+            if r.triggered:
+                starts.append(r.region_ids[0])
+        # Quiet gap long enough to exceed BOTH close_missing_frames >= 2 AND max_gap_ms >= 1500ms
+        quiet_frames = max(3, (2000 // step_ms) + 2)
+        closed_seen = False
+        for k in range(quiet_frames):
+            r = branch.evaluate(_loaded(5 + k, blank, step_ms=step_ms))
+            if r.metadata.get("closed_episodes"):
+                closed_seen = True
+        assert closed_seen
+        # Second car appears at same region -> must open a brand-new episode and trigger again
+        base_idx = 5 + quiet_frames
+        for j in range(4):
+            img = np.zeros((180, 240, 3), dtype=np.uint8)
+            img[80:104, 15 + j * 20 : 39 + j * 20] = 240
+            r = branch.evaluate(_loaded(base_idx + j, img, step_ms=step_ms))
+            if r.triggered:
+                starts.append(r.region_ids[0])
+        assert len(starts) == 2
+        assert starts[0] != starts[1]
+
+
+def test_accept_7_unified_heartbeat_and_displacement_throttler() -> None:
+    # Fast moving target triggers BOTH displacement >= 0.25 AND heartbeat within 10 frames at 2 FPS.
+    # Unified throttler must cap total emits to <= 2 (start + at most 1 update) and reset both baselines.
+    branch = MotionTrajectoryTrigger(
+        min_samples=3,
+        episode_update_min_ms=3500,
+        episode_update_min_frames=4,
+        episode_heartbeat_ms=4000,
+        episode_displacement_threshold=0.25,
+    )
+    emits = []
+    for idx in range(10):
+        img = np.zeros((200, 320, 3), dtype=np.uint8)
+        x = 8 + idx * 28
+        img[80:110, x : x + 26] = 245
+        r = branch.evaluate(_loaded(idx, img, step_ms=500))
+        if r.triggered:
+            emits.append((idx, r.metadata["per_region_metrics"][r.region_ids[0]]["episode_action"]))
+    assert 1 <= len(emits) <= 2
+    assert emits[0][1] == "start"
+    if len(emits) == 2:
+        assert emits[1][1] == "update"
+
+
+def test_accept_8_visibility_dark_glare_blur_and_non_blocking_diagnostics() -> None:
+    from ava_core.perception import assess_optical_quality
+
+    # 1. Pitch-black low-contrast frame -> unobservable_dark_fraction >= 0.8 & unknowns populated, NEVER blocks trigger
+    dark = np.full((240, 320, 3), 5, dtype=np.uint8)
+    q_dark = assess_optical_quality(dark)
+    assert q_dark["unobservable_dark_fraction"] >= 0.80
+    assert q_dark["observation_status"] == "unobservable"
+    assert "low_light_unobservable" in q_dark["flags"]
+
+    box = NormalizedBox(x1=0.3, y1=0.3, x2=0.5, y2=0.5, region_id="dark_hit")
+    fusion = FusionTrigger(
+        profile=SceneProfile.UI_STATEFUL,
+        branches={"hybrid_attention_v1": _SequenceStub("hybrid_attention_v1", [TriggerResult(True, 0.25, region=box, regions=[box])])},
+    )
+    run_dark = ReplayRunner(policy=fusion, clock=FakeClock(0)).run(_MemorySource([_loaded(0, dark)]))
+    assert len(run_dark.functional.packets) == 1  # read-only diagnostic NEVER suppresses branch
+    assert "low_light_unobservable" in run_dark.functional.packets[0].unknowns
+
+    # 2. Clipped highlights + wide bright bloom -> optical_glare_or_blur_degraded
+    glare = np.full((240, 320, 3), 60, dtype=np.uint8)
+    glare[40:180, 40:280] = 215  # wide bloom halo
+    glare[70:140, 90:230] = 255  # clipped highlights
+    q_glare = assess_optical_quality(glare)
+    assert q_glare["highlight_clipped_fraction"] >= 0.05
+    assert "optical_glare_or_blur_degraded" in q_glare["flags"]
+
+    # 3. Sharp solid-color wall -> low blur_indicator_confidence (NOT falsely labeled blurry!)
+    wall = np.full((240, 320, 3), 140, dtype=np.uint8)
+    q_wall = assess_optical_quality(wall)
+    assert q_wall["blur_indicator"] is None
+    assert q_wall["blur_indicator_confidence"] < 0.10
+    assert q_wall["observation_status"] == "nominal"
+
+    # 4. Crisp textured scene -> nominal
+    rng = np.random.default_rng(7)
+    crisp = rng.integers(40, 210, size=(240, 320, 3), dtype=np.uint8)
+    q_crisp = assess_optical_quality(crisp)
+    assert q_crisp["observation_status"] == "nominal"
+    assert q_crisp["flags"] == []
+
+
+

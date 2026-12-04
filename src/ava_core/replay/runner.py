@@ -254,6 +254,13 @@ class ReplayRunner:
                         trace_metrics["fusion_profile_status"] = result.metadata["profile_status"]
                     if "observation_integrity" in result.metadata:
                         trace_metrics["fusion_observation_integrity"] = result.metadata["observation_integrity"]
+                    if "observation_integrity_flags" in result.metadata:
+                        trace_metrics["fusion_observation_flags"] = list(
+                            result.metadata["observation_integrity_flags"]
+                        )
+                    eps = result.metadata.get("episodes")
+                    if isinstance(eps, list) and eps:
+                        trace_metrics["fusion_episodes"] = eps
                     b_res = result.metadata.get("branch_results")
                     if isinstance(b_res, dict):
                         trace_metrics["fusion_branches_triggered"] = sorted(
@@ -463,12 +470,19 @@ class ReplayRunner:
                         if export_mapping:
                             extra_ctx["export_roi_mapping"] = export_mapping
 
-                    packet_unknowns = (
-                        ["ego_motion_gate_unverified_static_coordinates_degraded"]
-                        if isinstance(result.metadata, dict)
-                        and result.metadata.get("profile_status") == "degraded_unverified_ego_motion"
-                        else None
-                    )
+                    packet_unknowns_list: list[str] = []
+                    if isinstance(result.metadata, dict):
+                        if result.metadata.get("profile_status") == "degraded_unverified_ego_motion":
+                            packet_unknowns_list.append("ego_motion_gate_unverified_static_coordinates_degraded")
+                        for flag in result.metadata.get("observation_integrity_flags", []):
+                            if flag in (
+                                "low_light_unobservable",
+                                "low_light_partial_unobservable",
+                                "target_roi_in_dark_zone",
+                                "optical_glare_or_blur_degraded",
+                            ):
+                                packet_unknowns_list.append(str(flag))
+                    packet_unknowns = packet_unknowns_list or None
                     packet = packet_builder.build(
                         event=event,
                         frame=frame,

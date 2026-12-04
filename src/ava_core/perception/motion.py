@@ -1,4 +1,9 @@
-"""Low-resource connected-component directional-motion branch; not a semantic multi-object tracker."""
+"""Low-resource connected-component directional-motion branch with Event Episode throttling.
+
+Maintains short nearest-centroid tracks and per-track event episodes (building -> active -> closed)
+to separate localized directional motion from oscillating clutter and prevent per-frame EvidencePacket
+floods on continuous traffic. Not a semantic multi-object tracker.
+"""
 
 from __future__ import annotations
 
@@ -26,20 +31,21 @@ class _MotionComponent:
 @dataclass
 class _ShortTrack:
     track_id: int
+    episode_id: str
     history: deque[tuple[int, float, float]]
+    first_seen_ms: int
     last_active_ms: int
+    episode_state: str = "building"  # "building" | "active" | "closed"
+    missing_frames: int = 0
     last_emit_ms: int | None = None
-    emit_count: int = 0
+    frames_since_emit: int = 0
+    last_emit_center: tuple[float, float] | None = None
+    episode_update_count: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
 
 
 class MotionTrajectoryTrigger:
-    """Lightweight BFS connected-component directional-motion detector.
-
-    Maintains short nearest-centroid tracks to separate localized directional motion
-    from oscillating background clutter (e.g. wind-blown foliage). This is a local
-    motion-event trigger, NOT a semantic multi-object tracker.
-    """
+    """Lightweight BFS connected-component directional-motion detector with Event Episode control."""
 
     def __init__(
         self,
@@ -56,6 +62,12 @@ class MotionTrajectoryTrigger:
         pad_cells: int = 1,
         max_tracks: int = 4,
         max_match_distance: float = 0.18,
+        close_missing_frames: int = 2,
+        episode_update_min_ms: int = 3500,
+        episode_update_min_frames: int = 4,
+        episode_heartbeat_ms: int = 4000,
+        episode_displacement_threshold: float = 0.25,
+        max_updates_per_episode: int | None = None,
     ) -> None:
         if (
             grid_rows < 2
@@ -71,6 +83,12 @@ class MotionTrajectoryTrigger:
             or pad_cells < 0
             or max_tracks < 1
             or max_match_distance <= 0.0
+            or close_missing_frames < 1
+            or episode_update_min_ms < 0
+            or episode_update_min_frames < 1
+            or episode_heartbeat_ms <= 0
+            or episode_displacement_threshold <= 0.0
+            or (max_updates_per_episode is not None and max_updates_per_episode < 0)
         ):
             raise ValueError("invalid motion configuration")
 
@@ -87,6 +105,14 @@ class MotionTrajectoryTrigger:
         self.pad_cells = int(pad_cells)
         self.max_tracks = int(max_tracks)
         self.max_match_distance = float(max_match_distance)
+        self.close_missing_frames = int(close_missing_frames)
+        self.episode_update_min_ms = int(episode_update_min_ms)
+        self.episode_update_min_frames = int(episode_update_min_frames)
+        self.episode_heartbeat_ms = int(episode_heartbeat_ms)
+        self.episode_displacement_threshold = float(episode_displacement_threshold)
+        self.max_updates_per_episode = (
+            int(max_updates_per_episode) if max_updates_per_episode is not None else None
+        )
         self.reset()
 
     @property
@@ -109,6 +135,12 @@ class MotionTrajectoryTrigger:
             "pad_cells": self.pad_cells,
             "max_tracks": self.max_tracks,
             "max_match_distance": self.max_match_distance,
+            "close_missing_frames": self.close_missing_frames,
+            "episode_update_min_ms": self.episode_update_min_ms,
+            "episode_update_min_frames": self.episode_update_min_frames,
+            "episode_heartbeat_ms": self.episode_heartbeat_ms,
+            "episode_displacement_threshold": self.episode_displacement_threshold,
+            "max_updates_per_episode": self.max_updates_per_episode,
         }
 
     def reset(self) -> None:
@@ -193,67 +225,118 @@ class MotionTrajectoryTrigger:
         components.sort(key=lambda comp: (-comp.cell_count, -comp.mean_diff, comp.box.y1, comp.box.x1))
         return components[: self.max_tracks * 2]
 
-    def _prune_tracks(self, ts: int) -> None:
-        self._tracks = [t for t in self._tracks if (ts - t.last_active_ms) <= self.max_gap_ms]
+    def _age_and_close_unmatched(
+        self,
+        ts: int,
+        matched_ids: set[int],
+    ) -> list[dict[str, Any]]:
+        closed: list[dict[str, Any]] = []
+        survivors: list[_ShortTrack] = []
+        for track in self._tracks:
+            if track.track_id in matched_ids:
+                survivors.append(track)
+                continue
+            track.missing_frames += 1
+            missing_ms = ts - track.last_active_ms
+            if track.missing_frames >= self.close_missing_frames and missing_ms >= self.max_gap_ms:
+                track.episode_state = "closed"
+                closed.append(
+                    {
+                        "track_id": track.track_id,
+                        "episode_id": track.episode_id,
+                        "episode_action": "close",
+                        "event_close_reason": "missing_confirmation_window",
+                        "missing_frames": track.missing_frames,
+                        "missing_ms": missing_ms,
+                        "first_seen_ms": track.first_seen_ms,
+                        "last_seen_ms": track.last_active_ms,
+                        "episode_update_count": track.episode_update_count,
+                    }
+                )
+            else:
+                survivors.append(track)
+        self._tracks = survivors
+        return closed
 
-    def _associate(self, ts: int, components: list[_MotionComponent]) -> list[tuple[_ShortTrack, _MotionComponent]]:
-        self._prune_tracks(ts)
+    def _associate(
+        self,
+        ts: int,
+        components: list[_MotionComponent],
+    ) -> tuple[list[tuple[_ShortTrack, _MotionComponent]], list[dict[str, Any]]]:
         pairs: list[tuple[float, int, int]] = []
-        for t_idx, track in enumerate(self._tracks):
+        for track in self._tracks:
             _, lx, ly = track.history[-1]
+            # Predict slight linear continuation when >= 2 samples exist
+            if len(track.history) >= 2:
+                _, px, py = track.history[-2]
+                pred_x = lx + 0.5 * (lx - px)
+                pred_y = ly + 0.5 * (ly - py)
+            else:
+                pred_x, pred_y = lx, ly
             for c_idx, comp in enumerate(components):
-                dist = hypot(comp.cx - lx, comp.cy - ly)
+                dist = min(hypot(comp.cx - lx, comp.cy - ly), hypot(comp.cx - pred_x, comp.cy - pred_y))
                 if dist <= self.max_match_distance:
                     pairs.append((dist, track.track_id, c_idx))
         pairs.sort(key=lambda item: (item[0], item[1], item[2]))
 
-        track_id_to_idx = {t.track_id: idx for idx, t in enumerate(self._tracks)}
-        matched_tracks: set[int] = set()
+        track_id_to_track = {t.track_id: t for t in self._tracks}
+        matched_track_ids: set[int] = set()
         matched_comps: set[int] = set()
         updated: list[tuple[_ShortTrack, _MotionComponent]] = []
 
         for _, tid, c_idx in pairs:
-            t_idx = track_id_to_idx[tid]
-            if t_idx in matched_tracks or c_idx in matched_comps:
+            if tid in matched_track_ids or c_idx in matched_comps:
                 continue
-            track = self._tracks[t_idx]
+            track = track_id_to_track[tid]
             comp = components[c_idx]
             track.history.append((ts, comp.cx, comp.cy))
             track.last_active_ms = ts
-            matched_tracks.add(t_idx)
+            track.missing_frames = 0
+            matched_track_ids.add(tid)
             matched_comps.add(c_idx)
             updated.append((track, comp))
+
+        closed_episodes = self._age_and_close_unmatched(ts, matched_track_ids)
 
         for c_idx, comp in enumerate(components):
             if c_idx in matched_comps:
                 continue
             if len(self._tracks) >= self.max_tracks:
-                # Evict oldest unmatched track deterministically
                 evict_candidates = [
                     (t.last_active_ms, t.track_id, idx)
                     for idx, t in enumerate(self._tracks)
-                    if idx not in matched_tracks
+                    if t.track_id not in matched_track_ids
                 ]
                 if not evict_candidates:
                     continue
                 evict_candidates.sort()
-                del self._tracks[evict_candidates[0][2]]
-                # Re-index matched_tracks is unnecessary because we only spawn below
-                matched_tracks = {
-                    idx for idx, t in enumerate(self._tracks) if any(u[0] is t for u in updated)
-                }
+                evicted = self._tracks.pop(evict_candidates[0][2])
+                closed_episodes.append(
+                    {
+                        "track_id": evicted.track_id,
+                        "episode_id": evicted.episode_id,
+                        "episode_action": "close",
+                        "event_close_reason": "track_capacity_evicted",
+                        "first_seen_ms": evicted.first_seen_ms,
+                        "last_seen_ms": evicted.last_active_ms,
+                    }
+                )
 
+            tid = self._next_track_id
+            self._next_track_id += 1
             new_track = _ShortTrack(
-                track_id=self._next_track_id,
+                track_id=tid,
+                episode_id=f"motion_ep_{tid}",
                 history=deque([(ts, comp.cx, comp.cy)], maxlen=self.min_samples),
+                first_seen_ms=ts,
                 last_active_ms=ts,
             )
-            self._next_track_id += 1
             self._tracks.append(new_track)
+            matched_track_ids.add(tid)
             updated.append((new_track, comp))
 
         updated.sort(key=lambda pair: pair[0].track_id)
-        return updated
+        return updated, closed_episodes
 
     def evaluate(
         self,
@@ -274,8 +357,17 @@ class MotionTrajectoryTrigger:
         fraction = active_count / float(active.size)
 
         if fraction > self.max_active_fraction:
-            # Global camera jolt / scene cut: clear active tracks so pre-cut tracks cannot contaminate post-cut motion.
-            cleared = len(self._tracks)
+            closed = [
+                {
+                    "track_id": t.track_id,
+                    "episode_id": t.episode_id,
+                    "episode_action": "close",
+                    "event_close_reason": "global_discontinuity",
+                    "first_seen_ms": t.first_seen_ms,
+                    "last_seen_ms": t.last_active_ms,
+                }
+                for t in self._tracks
+            ]
             self._tracks.clear()
             return TriggerResult(
                 triggered=False,
@@ -284,42 +376,59 @@ class MotionTrajectoryTrigger:
                 metadata={
                     "active_fraction": round(fraction, 6),
                     "active_tracks": 0,
-                    "cleared_tracks": cleared,
+                    "cleared_tracks": len(closed),
+                    "closed_episodes": closed,
                 },
             )
 
         if active_count < self.min_active_cells:
-            self._prune_tracks(ts)
+            closed = self._age_and_close_unmatched(ts, set())
             return TriggerResult(
                 triggered=False,
                 change_score=round(min(1.0, float(diff.max())), 6),
                 reason="motion_below_threshold",
-                metadata={"active_fraction": round(fraction, 6), "active_tracks": len(self._tracks)},
+                metadata={
+                    "active_fraction": round(fraction, 6),
+                    "active_tracks": len(self._tracks),
+                    "closed_episodes": closed,
+                },
             )
 
         components = self._extract_components(active, diff)
         if not components:
-            self._prune_tracks(ts)
+            closed = self._age_and_close_unmatched(ts, set())
             return TriggerResult(
                 triggered=False,
                 change_score=round(min(1.0, float(diff.max())), 6),
                 reason="motion_no_valid_component",
-                metadata={"active_fraction": round(fraction, 6), "active_tracks": len(self._tracks)},
+                metadata={
+                    "active_fraction": round(fraction, 6),
+                    "active_tracks": len(self._tracks),
+                    "closed_episodes": closed,
+                },
             )
 
-        updated = self._associate(ts, components)
+        updated, closed_episodes = self._associate(ts, components)
         emitted_boxes: list[NormalizedBox] = []
         per_region_scores: dict[str, float] = {}
         per_region_metrics: dict[str, dict[str, Any]] = {}
         track_diagnostics: list[dict[str, Any]] = []
-        any_cooldown = False
+        any_episode_throttled = False
         best_non_trigger_score = 0.0
 
         for track, comp in updated:
             if len(track.history) < self.min_samples:
                 best_non_trigger_score = max(best_non_trigger_score, comp.mean_diff)
                 track_diagnostics.append(
-                    {"track_id": track.track_id, "status": "building", "samples": len(track.history)}
+                    {
+                        "track_id": track.track_id,
+                        "episode_id": track.episode_id,
+                        "episode_action": "building",
+                        "status": "building",
+                        "samples": len(track.history),
+                        "first_seen_ms": track.first_seen_ms,
+                        "last_seen_ms": track.last_active_ms,
+                    }
                 )
                 continue
 
@@ -330,15 +439,18 @@ class MotionTrajectoryTrigger:
             )
             net = hypot(pts[-1][1] - pts[0][1], pts[-1][2] - pts[0][2])
             linearity = (net / path) if path > 0.0 else 0.0
-            # Normalized [0, 1] strength combining visual diff and displacement, keeping raw linearity in metadata
             disp_norm = min(1.0, net / max(self.min_displacement * 4.0, 1e-6))
             motion_strength = min(1.0, 0.5 * comp.mean_diff + 0.5 * disp_norm * linearity)
 
             if net < self.min_displacement or linearity < self.min_linearity:
+                if track.episode_state == "active":
+                    track.frames_since_emit += 1
                 best_non_trigger_score = max(best_non_trigger_score, motion_strength)
                 track_diagnostics.append(
                     {
                         "track_id": track.track_id,
+                        "episode_id": track.episode_id,
+                        "episode_action": "active_non_directional" if track.episode_state == "active" else "not_directional",
                         "status": "not_directional",
                         "trajectory_linearity": round(linearity, 6),
                         "net_displacement": round(net, 6),
@@ -346,44 +458,124 @@ class MotionTrajectoryTrigger:
                 )
                 continue
 
-            if track.last_emit_ms is not None and (ts - track.last_emit_ms) < self.cooldown_ms:
-                any_cooldown = True
-                best_non_trigger_score = max(best_non_trigger_score, motion_strength)
+            rid = f"motion_{track.track_id}"
+            if track.episode_state == "building":
+                # Episode start: always emit immediately once directional motion is established
+                track.episode_state = "active"
+                track.last_emit_ms = ts
+                track.frames_since_emit = 0
+                track.last_emit_center = (comp.cx, comp.cy)
+                box = comp.box.model_copy(update={"region_id": rid})
+                emitted_boxes.append(box)
+                per_region_scores[rid] = round(motion_strength, 6)
+                per_region_metrics[rid] = {
+                    "track_id": track.track_id,
+                    "episode_id": track.episode_id,
+                    "episode_action": "start",
+                    "first_seen_ms": track.first_seen_ms,
+                    "last_seen_ms": track.last_active_ms,
+                    "trajectory_linearity": round(linearity, 6),
+                    "net_displacement": round(net, 6),
+                    "mean_diff": round(comp.mean_diff, 6),
+                    "cell_count": comp.cell_count,
+                    "episode_update_count": 0,
+                }
                 track_diagnostics.append(
                     {
                         "track_id": track.track_id,
-                        "status": "cooldown",
+                        "episode_id": track.episode_id,
+                        "episode_action": "start",
+                        "status": "triggered",
                         "trajectory_linearity": round(linearity, 6),
                         "net_displacement": round(net, 6),
                     }
                 )
                 continue
 
-            rid = f"motion_{track.track_id}"
-            box = comp.box.model_copy(update={"region_id": rid})
-            track.last_emit_ms = ts
-            track.emit_count += 1
-            emitted_boxes.append(box)
-            per_region_scores[rid] = round(motion_strength, 6)
-            per_region_metrics[rid] = {
-                "track_id": track.track_id,
-                "trajectory_linearity": round(linearity, 6),
-                "net_displacement": round(net, 6),
-                "mean_diff": round(comp.mean_diff, 6),
-                "cell_count": comp.cell_count,
-            }
-            track_diagnostics.append(
-                {
+            # Active episode: unified update throttler shared across heartbeat AND displacement
+            track.frames_since_emit += 1
+            elapsed_since_emit = ts - (track.last_emit_ms if track.last_emit_ms is not None else ts)
+            disp_since_emit = (
+                hypot(comp.cx - track.last_emit_center[0], comp.cy - track.last_emit_center[1])
+                if track.last_emit_center is not None
+                else 0.0
+            )
+            under_cap = (
+                self.max_updates_per_episode is None
+                or track.episode_update_count < self.max_updates_per_episode
+            )
+            throttle_open = (
+                elapsed_since_emit >= self.episode_update_min_ms
+                and track.frames_since_emit >= self.episode_update_min_frames
+                and under_cap
+            )
+            want_heartbeat = elapsed_since_emit >= self.episode_heartbeat_ms
+            want_disp = disp_since_emit >= self.episode_displacement_threshold
+
+            if throttle_open and (want_heartbeat or want_disp):
+                update_reason = (
+                    "heartbeat_and_displacement"
+                    if (want_heartbeat and want_disp)
+                    else ("heartbeat" if want_heartbeat else "displacement")
+                )
+                track.episode_update_count += 1
+                # Reset BOTH heartbeat and displacement baselines simultaneously
+                track.last_emit_ms = ts
+                track.frames_since_emit = 0
+                track.last_emit_center = (comp.cx, comp.cy)
+
+                box = comp.box.model_copy(update={"region_id": rid})
+                emitted_boxes.append(box)
+                per_region_scores[rid] = round(motion_strength, 6)
+                per_region_metrics[rid] = {
                     "track_id": track.track_id,
-                    "status": "triggered",
+                    "episode_id": track.episode_id,
+                    "episode_action": "update",
+                    "update_reason": update_reason,
+                    "first_seen_ms": track.first_seen_ms,
+                    "last_seen_ms": track.last_active_ms,
+                    "displacement_since_last_export": round(disp_since_emit, 6),
                     "trajectory_linearity": round(linearity, 6),
                     "net_displacement": round(net, 6),
+                    "mean_diff": round(comp.mean_diff, 6),
+                    "cell_count": comp.cell_count,
+                    "episode_update_count": track.episode_update_count,
                 }
-            )
+                track_diagnostics.append(
+                    {
+                        "track_id": track.track_id,
+                        "episode_id": track.episode_id,
+                        "episode_action": "update",
+                        "update_reason": update_reason,
+                        "status": "triggered",
+                        "episode_update_count": track.episode_update_count,
+                    }
+                )
+            else:
+                any_episode_throttled = True
+                best_non_trigger_score = max(best_non_trigger_score, motion_strength)
+                supp_reason = (
+                    "episode_update_cap_reached"
+                    if not under_cap
+                    else ("unified_episode_throttle" if (want_heartbeat or want_disp) else "active_episode_steady")
+                )
+                track_diagnostics.append(
+                    {
+                        "track_id": track.track_id,
+                        "episode_id": track.episode_id,
+                        "episode_action": "suppressed_active_episode",
+                        "update_suppressed_reason": supp_reason,
+                        "status": "suppressed_active_episode",
+                        "frames_since_last_export": track.frames_since_emit,
+                        "ms_since_last_export": elapsed_since_emit,
+                        "displacement_since_last_export": round(disp_since_emit, 6),
+                        "episode_update_count": track.episode_update_count,
+                    }
+                )
 
         if not emitted_boxes:
-            if any_cooldown:
-                reason = "motion_cooldown"
+            if any_episode_throttled:
+                reason = "motion_active_episode_throttled"
             elif any(d["status"] == "not_directional" for d in track_diagnostics):
                 reason = "motion_not_directional"
             else:
@@ -392,7 +584,11 @@ class MotionTrajectoryTrigger:
                 triggered=False,
                 change_score=round(min(1.0, best_non_trigger_score), 6),
                 reason=reason,
-                metadata={"tracks": track_diagnostics, "active_tracks": len(self._tracks)},
+                metadata={
+                    "tracks": track_diagnostics,
+                    "closed_episodes": closed_episodes,
+                    "active_tracks": len(self._tracks),
+                },
             )
 
         union_box = NormalizedBox(
@@ -416,6 +612,7 @@ class MotionTrajectoryTrigger:
             attribution_candidates=["motion_trajectory"],
             metadata={
                 "tracks": track_diagnostics,
+                "closed_episodes": closed_episodes,
                 "per_region_scores": per_region_scores,
                 "per_region_metrics": per_region_metrics,
                 "trajectory_linearity": best_lin,
