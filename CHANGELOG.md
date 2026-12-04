@@ -8,6 +8,24 @@ Every change to this repository MUST append an entry here with:
 
 ---
 
+## [feat/pluggable-fusion-v1] — 2026-12-04 (feature branch; verification pending)
+
+- **Motivation / Source**: Project owner approved a bounded fusion integration: explicit SceneProfile + Hybrid + MotionTrajectory + ProtectedMicroROI + ROI budget guard, preserving the frozen v0.2 baseline.
+- **Added**:
+  - `src/ava_core/perception/fusion.py`: explicit three-profile configuration, candidate fusion, protected ROI area cap, ordinary ROI arbitration, cooldown, peripheral slot, normal pixel budget and full-frame fallback audit.
+  - `src/ava_core/perception/motion.py`: lightweight directional-motion event branch (not a semantic multi-object tracker).
+  - `src/ava_core/perception/protected_roi.py`: user/template-configured micro-ROI sentinel and rectangle-union area helper.
+  - `tests/unit/test_fusion.py`: initial profile, protected area, fusion metadata and stationary-motion tests.
+- **Changed**:
+  - `src/ava_core/perception/triggers.py`: extended TriggerResult with optional metadata and protected_regions, preserving existing call sites.
+  - `src/ava_core/perception/__init__.py`: exported fusion components and branches.
+  - `src/ava_core/replay/runner.py`: copied trigger metadata into EvidencePacket task_context for audit.
+- **Removed**: None.
+- **Verification**: Not yet run in a Python runtime. GitHub Actions / pytest verification is pending; do not treat this branch as accepted or merge-ready.
+- **Rollback Anchor**: `d668528b6afa0a51efa6418acb7f753c2d76f58a` / tag `v0.2.0-p2-export-fix`.
+ 
+---
+ 
 ## [v0.2.0-p2-export-fix] — 2026-12-03
 
 - **Motivation / Source**: Gemini × GPT 8-pair double-blind reading test on `sts2_combat_02` uncovered two concrete foveated export bugs in `ReplayRunner` (while keeping `hybrid_attention_v1` trigger parameters frozen): (1) E05 (`is_global_shift=True`) reported `foveated_pixel_ratio=1.0` yet still exported a 320px thumbnail (`0/10` cards readable by both models), and high-coverage ROI frames (`>=85%`) wasted up to `111.1%` pixels exporting both a 320px thumb and near-full ROIs; (2) tight grid-aligned ROIs clipped edge numbers (`5/`, `4/`) and split E07's central card description across a 1-row gap between `roi0` and `roi1`.
