@@ -24,6 +24,8 @@ class TriggerResult:
     region_ids: list[str] = field(default_factory=list)
     attribution_candidates: list[str] = field(default_factory=list)
     is_global_shift: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+    protected_regions: list[NormalizedBox] = field(default_factory=list)
 
 
 @runtime_checkable
