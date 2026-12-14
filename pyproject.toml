@@ -30,6 +30,7 @@ ava = "ava_core.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+exclude = ["ava_platform.windows.ava_desktop*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/unit", "tests/replay"]

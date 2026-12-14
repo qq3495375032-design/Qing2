@@ -146,3 +146,62 @@ Every change to this repository MUST append an entry here with:
 - **Changed / Removed**: None (initial commit).
 - **Verification**: Local headless `pytest -v` -> **19/19 passed**; CLI `ava compare` verified on both golden fixtures.
 - **Rollback Anchor**: Initial baseline tag `v0.2.0-p1-init`.
+
+## 2026-12-14 · Windows desktop 5.14.4.2 research snapshot
+
+Preserve the standalone desktop client and its session-memory tests for review without changing the headless core. The public copy reads the optional provider endpoint from configuration. Private recordings, settings and generated output are excluded.
+
+Changed README.md, pyproject.toml (exclude the standalone app from package discovery) and CHANGELOG.md. No removals.
+
+Added under `src/ava_platform/windows/ava_desktop`
+
+- `.gitignore`
+- `ARCHITECTURE.md`
+- `AVA-5.14.4.2.cmd`
+- `README.md`
+- `desktop/automatic.py`
+- `desktop/ava_ask_core.py`
+- `desktop/ava_budget.py`
+- `desktop/ava_core.py`
+- `desktop/ava_desktop.py`
+- `desktop/ava_desktop_watch.py`
+- `desktop/ava_ring_buffer.py`
+- `desktop/ava_target_lock.py`
+- `desktop/ava_transport.py`
+- `desktop/experience.py`
+- `desktop/glass.py`
+- `desktop/guard.py`
+- `desktop/local_text.py`
+- `desktop/observation.py`
+- `desktop/request_flow.py`
+- `desktop/studio.py`
+- `desktop/telemetry.py`
+- `desktop/vision.py`
+- `desktop/win_capture.py`
+- `desktop/working.py`
+- `glass/Host.cs`
+- `glass/app.js`
+- `glass/glass.css`
+- `glass/index.html`
+- `tests/test_5142.py`
+- `tests/test_audit_fixes.py`
+- `tests/test_auto.py`
+- `tests/test_browser.py`
+- `tests/test_daily.py`
+- `tests/test_desktop_apps.py`
+- `tests/test_dynamic.py`
+- `tests/test_glass.py`
+- `tests/test_history_followup.py`
+- `tests/test_local_window.py`
+- `tests/test_quick.py`
+- `tests/test_text.py`
+- `tests/test_visual_questions.py`
+- `tests/test_working.py`
+
+Verification on Windows x64, offline, no paid calls
+
+- Repository root, `python -B -m pytest -o addopts= -q` → 40 passed.
+- Desktop directory, `python -B -X utf8 -m unittest discover -s tests -v` → Ran 146 tests, OK.
+- Desktop directory, `.\AVA-5.14.4.2.cmd --check` → WebView2 self-check desktop-app/window-opt-in/demo/direct/preview/reply/memory/timeline/confirm/edit/forget/crop/pause/reset (exit 0).
+
+Rollback anchor `d668528b6afa0a51efa6418acb7f753c2d76f58a`. Revert the snapshot commit to remove this addition.

@@ -1,5 +1,7 @@
 # AVA — Adaptive Vision Agent (v0.2 Phase 1)
 
+> **Windows desktop research branch** · [AVA 5.14.4.2 使用说明](src/ava_platform/windows/ava_desktop/README.md) · [架构与历史实验](src/ava_platform/windows/ava_desktop/ARCHITECTURE.md) · Offline by default. Run the desktop app from its own directory.
+
 AVA is a lightweight, headless, replayable visual-event and cognitive-architecture experiment platform. Its long-term path starts from computer screen captures (e.g., strategy games) and continuous real-world videos, gradually evolving toward persistent real-world visual cognition.
 
 Full frozen specification: [`docs/SPEC_v0.2_FROZEN.md`](docs/SPEC_v0.2_FROZEN.md).

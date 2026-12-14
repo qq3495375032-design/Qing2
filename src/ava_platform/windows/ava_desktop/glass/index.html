@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-src 'none'; connect-src 'none'">
+<title>AVA · 观察台</title>
+<link rel="stylesheet" href="glass.css"><script defer src="app.js"></script>
+</head>
+<body spellcheck="false">
+<div class="ambient"></div>
+<svg width="0" height="0" aria-hidden="true" class="defs"><defs>
+<linearGradient id="brand" x1="0" x2="1" y1=".1" y2="1"><stop stop-color="#dad6fb"/><stop offset="1" stop-color="#82c6ce"/></linearGradient>
+<symbol id="logo" viewBox="0 0 40 40"><path d="M4 31 16 8Q20 1 24 8L36 31" stroke="url(#brand)" stroke-width="5.2" stroke-linecap="round" fill="none"/><path d="M12 24 16.5 31Q20 36 23 30L29 19" stroke="url(#brand)" stroke-width="4.3" stroke-linecap="round" fill="none"/></symbol>
+</defs></svg>
+<div class="shell">
+<header class="glass">
+ <div class="identity"><svg class="logo"><use href="#logo"/></svg><b>AVA</b></div>
+ <span id="status" class="badge"><i></i>准备中</span>
+ <div class="space"></div>
+ <nav class="switch"><button id="local">仅本地</button><button id="online">真实模型</button></nav>
+ <button id="pause" class="icon" title="暂停采集" aria-label="暂停采集"></button>
+ <button data-open="memory" class="quiet violet" title="工作记忆"><i data-i="layers"></i><span>工作记忆</span></button>
+ <button data-open="windows" id="pick" class="primary"><i data-i="plus"></i>选择窗口</button>
+ <button data-open="settings" class="icon" title="设置与诊断" aria-label="设置与诊断"><i data-i="settings"></i></button>
+</header>
+<main>
+ <aside>
+  <section class="glass live">
+   <h2><i data-i="monitor"></i>实时画面<span class="space"></span><button id="expand" class="icon" title="放大预览"><i data-i="expand"></i></button></h2>
+   <div class="viewport" id="viewport">
+    <div id="noFrame"><div class="illus"><span></span><span></span><span><i data-i="scan"></i></span></div><small id="frameMsg">选择窗口后显示画面</small></div>
+    <img id="live" hidden alt="当前授权画面"><div class="float" hidden id="frameInfo"></div>
+   </div>
+  </section>
+  <section class="glass sources">
+   <h2><i data-i="windows"></i>观察来源<em id="sourceCount">0</em><span class="space"></span><button data-open="windows" title="管理来源" class="icon"><i data-i="plus"></i></button></h2>
+   <div id="sourceList"></div>
+   <div class="foot" id="selection"></div>
+  </section>
+  <section class="glass working">
+   <h2><i data-i="layers"></i>会话工作记忆<span class="space"></span><button data-open="memory" class="icon" title="管理记忆"><i data-i="arrow"></i></button></h2>
+   <div id="summary"></div>
+  </section>
+ </aside>
+ <article class="glass chat">
+  <div class="chathead"><h2><i data-i="message"></i>对话</h2><span class="line"></span><span id="target"></span><span class="space"></span><button id="clear" class="icon" title="清除对话与待发预览"><i data-i="erase"></i></button></div>
+  <div id="stream">
+   <div id="intro">
+    <svg class="orb" viewBox="0 0 280 200" aria-hidden="true">
+     <defs>
+      <linearGradient id="rim" x1=".1" x2=".8" y1="0" y2="1"><stop stop-color="#f2edff"/><stop offset=".22" stop-color="#b7a9de"/><stop offset=".51" stop-color="#817fb3" stop-opacity=".2"/><stop offset=".82" stop-color="#88c6cd"/><stop offset="1" stop-color="#e2f8f6"/></linearGradient>
+      <linearGradient id="ribbon" x1=".1" y1=".1" x2="1" y2=".9"><stop stop-color="#dac9fa" stop-opacity=".5"/><stop offset=".36" stop-color="#b1a0db" stop-opacity=".08"/><stop offset=".65" stop-color="#7c9caf" stop-opacity=".19"/><stop offset="1" stop-color="#93cfd4" stop-opacity=".55"/></linearGradient>
+      <radialGradient id="lens" cx=".35" cy=".28" r=".75"><stop stop-color="#c4b7ea" stop-opacity=".22"/><stop offset=".62" stop-color="#535977" stop-opacity=".12"/><stop offset=".89" stop-color="#82b9c7" stop-opacity=".32"/><stop offset="1" stop-color="#c4edf5" stop-opacity=".7"/></radialGradient>
+      <path id="petal" d="M74 97 C51 45 130 15 168 43 C220 81 205 158 145 165 C111 170 87 127 74 97Z"/>
+     </defs>
+     <ellipse cx="140" cy="103" rx="121" ry="42" transform="rotate(-22 140 103)" fill="none" stroke="#bddbe5" opacity=".22" stroke-dasharray="2 6"/>
+     <g class="breathe" stroke="url(#rim)" stroke-width="1" fill="url(#ribbon)">
+      <use href="#petal" transform="rotate(65 140 100)"/><use href="#petal" transform="rotate(147 140 100)"/>
+      <use href="#petal" transform="rotate(-35 140 100)"/><use href="#petal" transform="rotate(-124 140 100)"/>
+      <circle cx="140" cy="100" r="60" fill="url(#lens)"/>
+      <path d="M94 74Q110 43 147 49" stroke="#f6f8ff" stroke-width="2" fill="none" opacity=".62" stroke-linecap="round"/>
+     </g>
+     <use href="#logo" x="114" y="74" width="52" height="52"/>
+     <g fill="#d2e4ee"><circle cx="41" cy="117" r="2.8"/><circle cx="225" cy="54" r="2"/><circle cx="213" cy="147" r="1.6"/></g>
+    </svg>
+    <h1 id="welcome">想一起看看什么？</h1>
+    <p id="hint">选择一个窗口开始观察，或直接输入文字问题。</p>
+    <div class="ideas"><button data-suggest="当前"><i data-i="scan"></i>解读当前画面</button><button data-suggest="历史"><i data-i="history"></i>回顾刚才</button><button data-suggest="继续任务"><i data-i="layers"></i>继续任务</button></div>
+   </div>
+   <div id="messages"></div>
+  </div>
+  <div class="composeBox">
+   <div id="feedback" role="status" hidden></div>
+   <div id="evidence" hidden><div class="evhead"><button id="fold"></button><span class="space"></span><button id="detail">核对原文</button><button id="discardPlan" class="icon" title="清空预览"><i data-i="x"></i></button></div><div id="strip"></div></div>
+   <div class="composer">
+    <div class="entry"><input maxlength="512" autocomplete="off" id="q" placeholder="问 AVA 一个问题…" aria-label="输入问题">
+     <button id="preview"><i data-i="eye"></i>预览</button>
+     <button class="primary" id="send" disabled>发送<i data-i="up"></i></button></div>
+    <div class="bottom"><div id="modes"></div><button id="quota" title="查看模型与用量" data-open="settings"></button></div>
+   </div>
+  </div>
+ </article>
+</main>
+</div>
+<div id="veil" hidden></div>
+<aside id="drawer" class="glass" inert><div class="dh"><h2 id="drawerTitle"></h2><button class="icon" id="close" title="关闭"><i data-i="x"></i></button></div><div id="drawerBody"></div></aside>
+<dialog id="modal" class="glass"><div class="dh"><h2 id="dialogTitle"></h2><button class="icon" id="dismiss" title="关闭"><i data-i="x"></i></button></div><div id="modalBody"></div></dialog>
+<div id="toast" role="alert" hidden></div>
+</body></html>
